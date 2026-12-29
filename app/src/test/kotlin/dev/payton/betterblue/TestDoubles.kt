@@ -45,6 +45,9 @@ import dev.payton.betterblue.data.SessionRepository
 import dev.payton.betterblue.data.StoredAccount
 import dev.payton.betterblue.data.StoredAccountsState
 import dev.payton.betterblue.data.VehicleSummaryPrinter
+import dev.payton.betterblue.widget.WidgetRefresher
+import dev.payton.betterblue.widget.WidgetSnapshotStore
+import dev.payton.betterblue.widget.WidgetStateSnapshot
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -424,6 +427,40 @@ class FakeBiometricConfirmer : BiometricConfirmer {
     }
 }
 
+class InMemoryWidgetSnapshotStore(
+    initial: WidgetStateSnapshot = WidgetStateSnapshot(),
+) : WidgetSnapshotStore {
+    private val _flow = MutableStateFlow(initial)
+    override val snapshotFlow: StateFlow<WidgetStateSnapshot> = _flow.asStateFlow()
+
+    var snapshot: WidgetStateSnapshot
+        get() = _flow.value
+        set(value) {
+            _flow.value = value
+        }
+
+    override suspend fun load(): WidgetStateSnapshot = _flow.value
+
+    override suspend fun save(snapshot: WidgetStateSnapshot) {
+        _flow.value = snapshot
+    }
+
+    override suspend fun update(
+        transform: (WidgetStateSnapshot) -> WidgetStateSnapshot,
+    ): WidgetStateSnapshot {
+        val next = transform(_flow.value)
+        _flow.value = next
+        return next
+    }
+}
+
+class RecordingWidgetRefresher : WidgetRefresher {
+    var refreshCount = 0
+    override suspend fun refreshAll() {
+        refreshCount++
+    }
+}
+
 class TestBetterBlueApplication : BetterBlueApplication() {
     val fakeGateway = FakeBetterBlueGateway()
     val fakeSessions = InMemorySessionRepository()
@@ -433,6 +470,10 @@ class TestBetterBlueApplication : BetterBlueApplication() {
     val recordingPrinter = RecordingSummaryPrinter()
     val fakeCarPhotoProcessor = FakeCarPhotoProcessor()
     val fakeBiometricConfirmer = FakeBiometricConfirmer()
+    val fakeWidgetStore = InMemoryWidgetSnapshotStore()
+    val recordingWidgetRefresher = RecordingWidgetRefresher()
+    val enqueuedWidgetCommands = mutableListOf<Pair<String?, String>>()
+    val enqueuedWidgetRefreshes = mutableListOf<String?>()
 
     override fun createGateway(): BetterBlueGateway = fakeGateway
     override fun createSessionRepository(): SessionRepository = fakeSessions
@@ -442,6 +483,14 @@ class TestBetterBlueApplication : BetterBlueApplication() {
     override fun createSummaryPrinter(): VehicleSummaryPrinter = recordingPrinter
     override fun createCarPhotoProcessor(): CarPhotoProcessor = fakeCarPhotoProcessor
     override fun createBiometricConfirmer(): BiometricConfirmer = fakeBiometricConfirmer
+    override fun createWidgetSnapshotStore(): WidgetSnapshotStore = fakeWidgetStore
+    override fun createWidgetRefresher(): WidgetRefresher = recordingWidgetRefresher
+    override fun enqueueWidgetCommand(vin: String?, commandType: String) {
+        enqueuedWidgetCommands.add(vin to commandType)
+    }
+    override fun enqueueWidgetRefresh(vin: String?) {
+        enqueuedWidgetRefreshes.add(vin)
+    }
 }
 
 fun sampleEvVehicle() = VehicleDto(

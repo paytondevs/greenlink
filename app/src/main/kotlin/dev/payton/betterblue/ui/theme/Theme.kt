@@ -136,7 +136,7 @@ private val GreenlinkTypography = Typography(
     labelSmall = BaseTypography.labelSmall.copy(fontFamily = GoogleSansFontFamily),
 )
 
-private val LightColors = lightColorScheme(
+internal val LightColors = lightColorScheme(
     primary = Color(0xFF0B57A4),
     onPrimary = Color(0xFFFFFFFF),
     primaryContainer = Color(0xFFD4E3FF),
@@ -168,7 +168,7 @@ private val LightColors = lightColorScheme(
     surfaceContainerHighest = Color(0xFFDCE3ED),
 )
 
-private val DarkColors = darkColorScheme(
+internal val DarkColors = darkColorScheme(
     primary = Color(0xFFA5C8FF),
     onPrimary = Color(0xFF00315F),
     primaryContainer = Color(0xFF004787),

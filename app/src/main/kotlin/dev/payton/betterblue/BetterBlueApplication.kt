@@ -17,6 +17,12 @@ import dev.payton.betterblue.data.LocationAddressResolver
 import dev.payton.betterblue.data.NetworkStatusMonitor
 import dev.payton.betterblue.data.SessionRepository
 import dev.payton.betterblue.data.VehicleSummaryPrinter
+import dev.payton.betterblue.widget.DataStoreWidgetSnapshotStore
+import dev.payton.betterblue.widget.GlanceWidgetRefresher
+import dev.payton.betterblue.widget.WidgetCommandWorker
+import dev.payton.betterblue.widget.WidgetRefresher
+import dev.payton.betterblue.widget.WidgetRefreshWorker
+import dev.payton.betterblue.widget.WidgetSnapshotStore
 
 open class BetterBlueApplication : Application() {
     open fun createGateway(): BetterBlueGateway = SwiftBetterBlueGateway(applicationContext)
@@ -27,4 +33,12 @@ open class BetterBlueApplication : Application() {
     open fun createSummaryPrinter(): VehicleSummaryPrinter = AndroidVehicleSummaryPrinter()
     open fun createCarPhotoProcessor(): CarPhotoProcessor = AndroidCarPhotoProcessor(applicationContext)
     open fun createBiometricConfirmer(): BiometricConfirmer = AndroidBiometricConfirmer()
+    open fun createWidgetSnapshotStore(): WidgetSnapshotStore = DataStoreWidgetSnapshotStore(applicationContext)
+    open fun createWidgetRefresher(): WidgetRefresher = GlanceWidgetRefresher(applicationContext)
+    open fun enqueueWidgetCommand(vin: String?, commandType: String) {
+        WidgetCommandWorker.enqueue(applicationContext, vin, commandType)
+    }
+    open fun enqueueWidgetRefresh(vin: String? = null) {
+        WidgetRefreshWorker.enqueueImmediate(applicationContext, vin)
+    }
 }

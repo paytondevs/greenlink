@@ -121,11 +121,21 @@ import dev.payton.betterblue.ui.screens.VehicleSidebarPane
 import dev.payton.betterblue.ui.screens.confirmationCopyFor
 import dev.payton.betterblue.ui.theme.ExpressiveMotion
 
+sealed interface WidgetDeepLink {
+    val vin: String?
+
+    data class OpenClimateSheet(override val vin: String? = null) : WidgetDeepLink
+    data class OpenChargingSheet(override val vin: String? = null) : WidgetDeepLink
+    data class SelectVehicle(override val vin: String) : WidgetDeepLink
+}
+
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun BetterBlueApp(
     viewModel: BetterBlueViewModel,
     windowLayoutInfo: WindowLayoutInfo?,
+    pendingDeepLink: WidgetDeepLink? = null,
+    onConsumeDeepLink: () -> Unit = {},
     onExportLogs: (String) -> Unit,
     @Suppress("UNUSED_PARAMETER") onPrintSummary: (VehicleDto, VehicleStatusDto?) -> Unit,
     onOpenInMaps: (Double, Double, String) -> Unit,
@@ -157,6 +167,31 @@ fun BetterBlueApp(
     LaunchedEffect(state.selectedVin, state.isSignedIn) {
         if (!state.isSignedIn) {
             expandedTripId = null
+        }
+    }
+
+    LaunchedEffect(pendingDeepLink, state.isSignedIn, state.vehicles, state.selectedStatus) {
+        val link = pendingDeepLink ?: return@LaunchedEffect
+        if (!state.isSignedIn || state.vehicles.isEmpty()) return@LaunchedEffect
+        val targetVin = link.vin?.takeIf { vin -> state.vehicles.any { it.vin == vin } }
+        if (targetVin != null && targetVin != state.selectedVin) {
+            viewModel.selectVehicle(targetVin)
+        }
+        viewModel.selectSection(AppSection.VEHICLE)
+        when (link) {
+            is WidgetDeepLink.OpenClimateSheet -> {
+                showClimateSheet = true
+                onConsumeDeepLink()
+            }
+            is WidgetDeepLink.OpenChargingSheet -> {
+                if (state.selectedStatus?.evStatus != null) {
+                    showChargingSheet = true
+                    onConsumeDeepLink()
+                }
+            }
+            is WidgetDeepLink.SelectVehicle -> {
+                onConsumeDeepLink()
+            }
         }
     }
 

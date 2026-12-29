@@ -18,6 +18,8 @@ captures/
 # Keystores & secrets
 *.jks
 *.keystore
+keystore.properties
+play-store-keys.json
 google-services.json
 
 # Prebuilt Swift Android shared libraries (~250 MB; rebuild with ./scripts/build-swift-android.sh)

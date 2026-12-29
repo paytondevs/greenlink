@@ -24,11 +24,18 @@ import dev.payton.betterblue.data.VehicleSummaryPrinter
 import dev.payton.betterblue.data.buildMapsGeoUri
 import dev.payton.betterblue.ui.BetterBlueApp
 import dev.payton.betterblue.ui.BetterBlueViewModel
+import dev.payton.betterblue.ui.WidgetDeepLink
 import dev.payton.betterblue.ui.theme.BetterBlueTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
+
+    companion object {
+        const val EXTRA_OPEN_CLIMATE_SHEET = "dev.payton.betterblue.EXTRA_OPEN_CLIMATE_SHEET"
+        const val EXTRA_OPEN_CHARGING_SHEET = "dev.payton.betterblue.EXTRA_OPEN_CHARGING_SHEET"
+        const val EXTRA_TARGET_VIN = "dev.payton.betterblue.EXTRA_TARGET_VIN"
+    }
 
     private val app: BetterBlueApplication
         get() = application as BetterBlueApplication
@@ -44,10 +51,13 @@ class MainActivity : FragmentActivity() {
             locationResolver = app.createLocationResolver(),
             networkMonitor = app.createNetworkMonitor(),
             carPhotoProcessor = app.createCarPhotoProcessor(),
+            widgetSnapshotStore = app.createWidgetSnapshotStore(),
+            widgetRefresher = app.createWidgetRefresher(),
         )
     }
 
     internal val windowLayoutInfoState = MutableStateFlow<WindowLayoutInfo?>(null)
+    private val pendingDeepLinkState = MutableStateFlow<WidgetDeepLink?>(null)
     private var pendingExportJson: String? = null
 
     private val exportLogsLauncher = registerForActivityResult(
@@ -74,6 +84,7 @@ class MainActivity : FragmentActivity() {
 
         summaryPrinter = app.createSummaryPrinter()
         biometricConfirmer = app.createBiometricConfirmer()
+        handleWidgetDeepLink(intent)
 
         lifecycleScope.launch {
             WindowInfoTracker.getOrCreate(this@MainActivity)
@@ -85,11 +96,14 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val layoutInfo by windowLayoutInfoState.collectAsState()
+            val pendingDeepLink by pendingDeepLinkState.collectAsState()
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             BetterBlueTheme(themePreference = uiState.preferences.themePreference) {
                 BetterBlueApp(
                     viewModel = viewModel,
                     windowLayoutInfo = layoutInfo,
+                    pendingDeepLink = pendingDeepLink,
+                    onConsumeDeepLink = { pendingDeepLinkState.value = null },
                     onExportLogs = { json ->
                         pendingExportJson = json
                         exportLogsLauncher.launch("greenlink_http_logs.json")
@@ -111,6 +125,36 @@ class MainActivity : FragmentActivity() {
                         )
                     },
                 )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleWidgetDeepLink(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.syncFromWidgetSnapshot()
+    }
+
+    private fun handleWidgetDeepLink(intent: Intent?) {
+        intent ?: return
+        val vin = intent.getStringExtra(EXTRA_TARGET_VIN)
+        when {
+            intent.getBooleanExtra(EXTRA_OPEN_CLIMATE_SHEET, false) -> {
+                pendingDeepLinkState.value = WidgetDeepLink.OpenClimateSheet(vin = vin)
+                intent.removeExtra(EXTRA_OPEN_CLIMATE_SHEET)
+            }
+            intent.getBooleanExtra(EXTRA_OPEN_CHARGING_SHEET, false) -> {
+                pendingDeepLinkState.value = WidgetDeepLink.OpenChargingSheet(vin = vin)
+                intent.removeExtra(EXTRA_OPEN_CHARGING_SHEET)
+            }
+            !vin.isNullOrBlank() -> {
+                pendingDeepLinkState.value = WidgetDeepLink.SelectVehicle(vin = vin)
+                intent.removeExtra(EXTRA_TARGET_VIN)
             }
         }
     }

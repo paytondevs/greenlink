@@ -9,19 +9,16 @@ import dev.payton.betterblue.bridge.BetterBlueApiException
 import dev.payton.betterblue.bridge.BetterBlueGateway
 import dev.payton.betterblue.bridge.Brand
 import dev.payton.betterblue.bridge.BridgeEvent
-import dev.payton.betterblue.bridge.ChargingScheduleDto
 import dev.payton.betterblue.bridge.ClientConfigDto
 import dev.payton.betterblue.bridge.ClimateOptionsDto
 import dev.payton.betterblue.bridge.EvTripSummaryDto
 import dev.payton.betterblue.bridge.HttpLogDto
 import dev.payton.betterblue.bridge.MfaChallenge
 import dev.payton.betterblue.bridge.MfaMethod
-import dev.payton.betterblue.bridge.OffPeakWindowDto
 import dev.payton.betterblue.bridge.Region
 import dev.payton.betterblue.bridge.RuntimeStatus
 import dev.payton.betterblue.bridge.SurroundViewCaptureDto
 import dev.payton.betterblue.bridge.SwiftLogDto
-import dev.payton.betterblue.bridge.TimeOfDayDto
 import dev.payton.betterblue.bridge.VehicleCommandDto
 import dev.payton.betterblue.bridge.VehicleDto
 import dev.payton.betterblue.bridge.VehicleStatusDto
@@ -36,11 +33,16 @@ import dev.payton.betterblue.data.LocationAddressResolver
 import dev.payton.betterblue.data.MaskBrushStroke
 import dev.payton.betterblue.data.NetworkStatusMonitor
 import dev.payton.betterblue.data.NormalizedCropRect
+import dev.payton.betterblue.data.OptimisticStatusReconciler
 import dev.payton.betterblue.data.SessionRepository
 import dev.payton.betterblue.data.StoredAccount
 import dev.payton.betterblue.data.StoredAccountsState
 import dev.payton.betterblue.data.TemperatureDisplayUnit
 import dev.payton.betterblue.data.ThemePreference
+import dev.payton.betterblue.widget.WidgetRefresher
+import dev.payton.betterblue.widget.WidgetSnapshotStore
+import dev.payton.betterblue.widget.WidgetStateSnapshot
+import dev.payton.betterblue.widget.WidgetVehicleSnapshot
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -222,27 +224,20 @@ class BetterBlueViewModel(
     private val networkMonitor: NetworkStatusMonitor,
     private val carPhotoProcessor: CarPhotoProcessor? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val widgetSnapshotStore: WidgetSnapshotStore? = null,
+    private val widgetRefresher: WidgetRefresher? = null,
 ) : ViewModel() {
 
     private companion object {
         const val MAX_LOGS = 200
-        const val OPTIMISTIC_SETTLE_WINDOW_MS = 45_000L
         val ExportJson = Json { prettyPrint = true; encodeDefaults = true }
     }
-
-    private enum class CommandDomain { LOCK, CLIMATE, CHARGE, TARGET_SOC, SCHEDULE }
-
-    private data class OptimisticPatch(
-        val domain: CommandDomain,
-        val command: VehicleCommandDto,
-        val sentAtMs: Long,
-        val baselineSyncDateMs: Long?,
-    )
 
     private val _uiState = MutableStateFlow(BetterBlueUiState(isOnline = networkMonitor.isOnline.value))
     val uiState: StateFlow<BetterBlueUiState> = _uiState.asStateFlow()
 
-    private val activeOptimisticPatches = mutableMapOf<String, MutableMap<CommandDomain, OptimisticPatch>>()
+    private val activeOptimisticPatches =
+        mutableMapOf<String, MutableMap<OptimisticStatusReconciler.CommandDomain, OptimisticStatusReconciler.OptimisticPatch>>()
     private var lastRetryAction: (() -> Unit)? = null
 
     init {
@@ -565,6 +560,7 @@ class BetterBlueViewModel(
                 )
             }
             if (wasActive) {
+                pushWidgetSnapshot()
                 val next = updated.accounts.firstOrNull()
                 if (next != null) {
                     attemptAutoResume(next)
@@ -605,6 +601,7 @@ class BetterBlueViewModel(
                     errorCard = null,
                 )
             }
+            pushWidgetSnapshot()
         }
     }
 
@@ -872,6 +869,7 @@ class BetterBlueViewModel(
                     isLoadingVehicles = false,
                 )
             }
+            pushWidgetSnapshot()
             if (autoFetchStatus && chosenVin != null) {
                 refreshSelectedVehicleStatus(cached = true)
             }
@@ -882,8 +880,33 @@ class BetterBlueViewModel(
 
     fun selectVehicle(vin: String) {
         _uiState.update { it.copy(selectedVin = vin) }
+        pushWidgetSnapshotAsync()
         if (_uiState.value.statusesByVin[vin] == null) {
             refreshSelectedVehicleStatus(cached = true)
+        }
+    }
+
+    /**
+     * Absorbs fresher telemetry or optimistic patches written by home screen
+     * widgets while the app was in the background.
+     */
+    fun syncFromWidgetSnapshot() {
+        val store = widgetSnapshotStore ?: return
+        viewModelScope.launch {
+            val snap = withContext(ioDispatcher) { runCatching { store.load() }.getOrNull() } ?: return@launch
+            if (!snap.isSignedIn || snap.vehicles.isEmpty()) return@launch
+            _uiState.update { current ->
+                if (!current.isSignedIn) return@update current
+                val mergedStatuses = current.statusesByVin.toMutableMap()
+                for (v in snap.vehicles) {
+                    val incoming = v.status ?: continue
+                    val existing = mergedStatuses[v.vin]
+                    if (existing == null || incoming.lastUpdatedMs >= existing.lastUpdatedMs) {
+                        mergedStatuses[v.vin] = incoming
+                    }
+                }
+                current.copy(statusesByVin = mergedStatuses)
+            }
         }
     }
 
@@ -918,6 +941,7 @@ class BetterBlueViewModel(
                         statusBanner = if (cached) null else "Live status updated",
                     )
                 }
+                pushWidgetSnapshot()
                 if (reconciled.hasCoordinates) {
                     resolveVehicleAddress(vehicle.vin, reconciled.location.latitude, reconciled.location.longitude)
                 }
@@ -953,9 +977,9 @@ class BetterBlueViewModel(
         if (handle == 0L || token == null || state.activeCommandType != null) return
 
         val previousStatus = state.statusesByVin[vehicle.vin]
-        val domain = commandDomain(command.type)
+        val domain = OptimisticStatusReconciler.commandDomain(command.type)
         val patch = domain?.let {
-            OptimisticPatch(
+            OptimisticStatusReconciler.OptimisticPatch(
                 domain = it,
                 command = command,
                 sentAtMs = System.currentTimeMillis(),
@@ -966,7 +990,7 @@ class BetterBlueViewModel(
         if (patch != null) {
             activeOptimisticPatches.getOrPut(vehicle.vin) { mutableMapOf() }[patch.domain] = patch
         }
-        val optimisticStatus = previousStatus?.let { applyOptimisticCommand(it, command) }
+        val optimisticStatus = previousStatus?.let { OptimisticStatusReconciler.applyOptimisticCommand(it, command) }
 
         lastRetryAction = { sendCommand(command, label, autoRefreshAfter) }
         viewModelScope.launch {
@@ -982,6 +1006,7 @@ class BetterBlueViewModel(
                     },
                 )
             }
+            pushWidgetSnapshot()
             try {
                 withContext(ioDispatcher) {
                     gateway.sendCommand(handle, vehicle, token, command)
@@ -992,6 +1017,7 @@ class BetterBlueViewModel(
                         commandStageLabel = null,
                     )
                 }
+                pushWidgetSnapshot()
                 if (autoRefreshAfter) {
                     val freshStatus = runCatching {
                         withContext(ioDispatcher) {
@@ -1005,6 +1031,7 @@ class BetterBlueViewModel(
                                 statusesByVin = current.statusesByVin + (vehicle.vin to reconciled),
                             )
                         }
+                        pushWidgetSnapshot()
                     }
                 }
             } catch (t: Throwable) {
@@ -1030,34 +1057,10 @@ class BetterBlueViewModel(
                         errorCard = mapThrowable(t),
                     )
                 }
+                pushWidgetSnapshot()
             }
         }
     }
-
-    private fun commandDomain(type: String): CommandDomain? = when (type) {
-        "lock", "unlock" -> CommandDomain.LOCK
-        "startClimate", "stopClimate" -> CommandDomain.CLIMATE
-        "startCharge", "stopCharge" -> CommandDomain.CHARGE
-        "setTargetSOC" -> CommandDomain.TARGET_SOC
-        "setChargingSchedule" -> CommandDomain.SCHEDULE
-        else -> null
-    }
-
-    private fun patchIsReflectedInServerStatus(patch: OptimisticPatch, server: VehicleStatusDto): Boolean =
-        when (patch.command.type) {
-            "lock" -> server.lockStatus.equals("locked", ignoreCase = true)
-            "unlock" -> server.lockStatus.equals("unlocked", ignoreCase = true)
-            "startClimate" -> server.climateStatus.airControlOn
-            "stopClimate" -> !server.climateStatus.airControlOn
-            "startCharge" -> server.evStatus?.charging == true
-            "stopCharge" -> server.evStatus?.charging == false
-            "setTargetSOC" -> {
-                val acOk = patch.command.acLevel == null || server.evStatus?.targetSocAC?.toInt() == patch.command.acLevel
-                val dcOk = patch.command.dcLevel == null || server.evStatus?.targetSocDC?.toInt() == patch.command.dcLevel
-                acOk && dcOk
-            }
-            else -> false
-        }
 
     private fun reconcileWithOptimisticPatches(
         vin: String,
@@ -1065,88 +1068,7 @@ class BetterBlueViewModel(
         nowMs: Long = System.currentTimeMillis(),
     ): VehicleStatusDto {
         val patches = activeOptimisticPatches[vin] ?: return serverStatus
-        if (patches.isEmpty()) return serverStatus
-        var result = serverStatus
-        val toRemove = mutableListOf<CommandDomain>()
-        for ((domain, patch) in patches) {
-            val settledByMatch = patchIsReflectedInServerStatus(patch, serverStatus)
-            val syncedAfterCommand = serverStatus.syncDateMs != null &&
-                serverStatus.syncDateMs!! >= patch.sentAtMs &&
-                serverStatus.syncDateMs != patch.baselineSyncDateMs
-            val expired = (nowMs - patch.sentAtMs) >= OPTIMISTIC_SETTLE_WINDOW_MS
-            if (settledByMatch || syncedAfterCommand || expired) {
-                toRemove.add(domain)
-            } else {
-                // Server cache is still stale from before the command — preserve the optimistic state
-                result = applyOptimisticCommand(result, patch.command)
-            }
-        }
-        toRemove.forEach { patches.remove(it) }
-        return result
-    }
-
-    private fun applyOptimisticCommand(
-        status: VehicleStatusDto,
-        command: VehicleCommandDto,
-    ): VehicleStatusDto = when (command.type) {
-        "lock" -> status.copy(lockStatus = "locked")
-        "unlock" -> status.copy(lockStatus = "unlocked")
-        "startClimate" -> {
-            val opts = command.climateOptions
-            status.copy(
-                climateStatus = status.climateStatus.copy(
-                    airControlOn = true,
-                    defrostOn = opts?.defrost ?: status.climateStatus.defrostOn,
-                    steeringWheelHeatingOn = (opts?.steeringWheel ?: 0) > 0,
-                    temperature = opts?.temperature ?: status.climateStatus.temperature,
-                ),
-            )
-        }
-        "stopClimate" -> status.copy(
-            climateStatus = status.climateStatus.copy(
-                airControlOn = false,
-                defrostOn = false,
-                steeringWheelHeatingOn = false,
-            ),
-        )
-        "startCharge" -> status.copy(
-            evStatus = status.evStatus?.copy(charging = true),
-        )
-        "stopCharge" -> status.copy(
-            evStatus = status.evStatus?.copy(charging = false, chargeSpeed = 0.0),
-        )
-        "setTargetSOC" -> {
-            val ev = status.evStatus
-            status.copy(
-                evStatus = ev?.copy(
-                    targetSocAC = command.acLevel?.toDouble() ?: ev.targetSocAC,
-                    targetSocDC = command.dcLevel?.toDouble() ?: ev.targetSocDC,
-                ),
-            )
-        }
-        "setChargingSchedule" -> {
-            val ev = status.evStatus
-            val sh = command.startHour
-            val sm = command.startMinute
-            val eh = command.endHour
-            val em = command.endMinute
-            if (ev != null && sh != null && sm != null && eh != null && em != null) {
-                status.copy(
-                    evStatus = ev.copy(
-                        chargingSchedule = ChargingScheduleDto(
-                            offPeakWindow = OffPeakWindowDto(
-                                start = TimeOfDayDto(sh, sm),
-                                end = TimeOfDayDto(eh, em),
-                            ),
-                            offPeakPreference = ev.chargingSchedule?.offPeakPreference,
-                        ),
-                    ),
-                )
-            } else {
-                status
-            }
-        }
-        else -> status
+        return OptimisticStatusReconciler.reconcile(serverStatus, patches, nowMs)
     }
 
     fun applyClimatePreset(preset: ClimatePreset) {
@@ -1538,6 +1460,43 @@ class BetterBlueViewModel(
         _uiState.update { it.copy(preferences = updated) }
         viewModelScope.launch {
             withContext(ioDispatcher) { sessionRepository.savePreferences(updated) }
+            pushWidgetSnapshot()
+        }
+    }
+
+    private fun pushWidgetSnapshotAsync() {
+        viewModelScope.launch { pushWidgetSnapshot() }
+    }
+
+    private suspend fun pushWidgetSnapshot() {
+        val store = widgetSnapshotStore ?: return
+        val state = _uiState.value
+        val accountKey = state.activeAccount?.accountKey.orEmpty()
+        val snapshots = state.vehicles.map { v ->
+            WidgetVehicleSnapshot.from(
+                accountKey = accountKey,
+                vehicle = v,
+                status = state.statusesByVin[v.vin],
+            )
+        }
+        val patchesCopy = activeOptimisticPatches.mapValues { (_, map) -> map.toMap() }
+        val payload = WidgetStateSnapshot(
+            isSignedIn = state.isSignedIn,
+            activeAccountKey = state.activeAccount?.accountKey,
+            activeVin = state.selectedVehicle?.vin,
+            vehicles = snapshots,
+            distanceUnit = state.preferences.distanceUnit,
+            temperatureUnit = state.preferences.temperatureUnit,
+            preferRangeOverPercent = state.preferences.preferRangeOverPercent,
+            activePatchesByVin = patchesCopy,
+            pendingCommandType = state.activeCommandType,
+            pendingCommandVin = state.selectedVehicle?.vin,
+            pendingCommandStartedAtMs = if (state.activeCommandType != null) System.currentTimeMillis() else 0L,
+            isRefreshing = state.isRefreshingStatus,
+        )
+        withContext(ioDispatcher) {
+            runCatching { store.save(payload) }
+            runCatching { widgetRefresher?.refreshAll() }
         }
     }
 
@@ -1630,6 +1589,8 @@ class BetterBlueViewModel(
         private val locationResolver: LocationAddressResolver,
         private val networkMonitor: NetworkStatusMonitor,
         private val carPhotoProcessor: CarPhotoProcessor? = null,
+        private val widgetSnapshotStore: WidgetSnapshotStore? = null,
+        private val widgetRefresher: WidgetRefresher? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T = BetterBlueViewModel(
@@ -1639,6 +1600,8 @@ class BetterBlueViewModel(
             locationResolver = locationResolver,
             networkMonitor = networkMonitor,
             carPhotoProcessor = carPhotoProcessor,
+            widgetSnapshotStore = widgetSnapshotStore,
+            widgetRefresher = widgetRefresher,
         ) as T
     }
 }

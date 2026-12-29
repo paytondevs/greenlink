@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Greenlink</string>
+    <string name="widget_controls_label">Vehicle Controls</string>
+    <string name="widget_controls_description">Unlock, lock, control climate, and start or stop charging from your home screen.</string>
+    <string name="widget_range_label">Range &amp; Charge</string>
+    <string name="widget_range_description">Check estimated range, battery or fuel percentage, and live charging status at a glance.</string>
+    <string name="widget_range_preview_distance">228 mi</string>
+    <string name="widget_range_preview_status">82% · Charging</string>
 </resources>

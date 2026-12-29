@@ -1,9 +1,38 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+val localProperties = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use(::load)
+}
+
+/**
+ * Release signing, from keystore.properties next to local.properties (not checked in) or, for CI,
+ * the GREENLINK_KEYSTORE_FILE, GREENLINK_KEYSTORE_PASSWORD, GREENLINK_KEY_ALIAS and
+ * GREENLINK_KEY_PASSWORD environment variables.
+ */
+val keystoreProperties = Properties().apply {
+    rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use(::load)
+}
+
+fun signingValue(property: String, variable: String): String? =
+    keystoreProperties.getProperty(property) ?: providers.environmentVariable(variable).orNull
+
+val appVersionName: String = providers.environmentVariable("VERSION_NAME").orNull
+    ?: providers.gradleProperty("versionName").orNull
+    ?: "1.2.0"
+
+val appVersionCode: Int = (
+    providers.environmentVariable("VERSION_CODE").orNull
+        ?: providers.gradleProperty("versionCode").orNull
+        ?: localProperties.getProperty("versionCode")
+        ?: "3"
+    ).trim().toInt()
 
 android {
     namespace = "dev.payton.betterblue"
@@ -14,8 +43,8 @@ android {
         applicationId = "dev.payton.betterblue"
         minSdk = 28
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         setProperty("archivesBaseName", "Greenlink")
 
@@ -26,9 +55,23 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        val storeFilePath = signingValue("storeFile", "GREENLINK_KEYSTORE_FILE")
+        if (!storeFilePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = rootProject.file(storeFilePath)
+                storePassword = signingValue("storePassword", "GREENLINK_KEYSTORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "GREENLINK_KEY_ALIAS")
+                keyPassword = signingValue("keyPassword", "GREENLINK_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -90,6 +133,11 @@ dependencies {
     implementation("androidx.window:window:1.3.0")
     implementation("androidx.datastore:datastore-preferences:1.1.3")
     implementation("androidx.graphics:graphics-path:1.0.1")
+    implementation("androidx.graphics:graphics-shapes:1.1.0")
+    implementation("androidx.glance:glance:1.1.1")
+    implementation("androidx.glance:glance-appwidget:1.1.1")
+    implementation("androidx.glance:glance-material3:1.1.1")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0")
@@ -111,4 +159,7 @@ dependencies {
     testImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation("androidx.test:core-ktx:1.6.1")
     testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.glance:glance-testing:1.1.1")
+    testImplementation("androidx.glance:glance-appwidget-testing:1.1.1")
+    testImplementation("androidx.work:work-testing:2.10.0")
 }
