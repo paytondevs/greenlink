@@ -1,0 +1,3 @@
+-keep class dev.payton.betterblue.bridge.NativeAsyncCallback { *; }
+-keep class dev.payton.betterblue.bridge.NativeEventCallback { *; }
+-keep class dev.payton.betterblue.bridge.BetterBlueNative { *; }

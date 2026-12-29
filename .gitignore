@@ -1,0 +1,24 @@
+# Gradle & build outputs
+.gradle/
+.kotlin/
+build/
+*/build/
+.cxx/
+*/.cxx/
+
+# Local SDK & IDE config
+local.properties
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+captures/
+
+# Keystores & secrets
+*.jks
+*.keystore
+google-services.json
+
+# Prebuilt Swift Android shared libraries (~250 MB; rebuild with ./scripts/build-swift-android.sh)
+betterbluekit-android/src/main/jniLibs/**/*.so

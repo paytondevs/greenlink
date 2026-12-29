@@ -1,0 +1,142 @@
+package dev.payton.betterblue
+
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
+import android.view.KeyboardShortcutInfo
+import android.view.Menu
+import android.view.WindowManager
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.window.layout.WindowInfoTracker
+import androidx.window.layout.WindowLayoutInfo
+import dev.payton.betterblue.data.BiometricConfirmer
+import dev.payton.betterblue.data.VehicleSummaryPrinter
+import dev.payton.betterblue.data.buildMapsGeoUri
+import dev.payton.betterblue.ui.BetterBlueApp
+import dev.payton.betterblue.ui.BetterBlueViewModel
+import dev.payton.betterblue.ui.theme.BetterBlueTheme
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+
+class MainActivity : FragmentActivity() {
+
+    private val app: BetterBlueApplication
+        get() = application as BetterBlueApplication
+
+    private lateinit var summaryPrinter: VehicleSummaryPrinter
+    private lateinit var biometricConfirmer: BiometricConfirmer
+
+    private val viewModel: BetterBlueViewModel by viewModels {
+        BetterBlueViewModel.Factory(
+            gateway = app.createGateway(),
+            sessionRepository = app.createSessionRepository(),
+            credentialVault = app.createCredentialVault(),
+            locationResolver = app.createLocationResolver(),
+            networkMonitor = app.createNetworkMonitor(),
+            carPhotoProcessor = app.createCarPhotoProcessor(),
+        )
+    }
+
+    internal val windowLayoutInfoState = MutableStateFlow<WindowLayoutInfo?>(null)
+    private var pendingExportJson: String? = null
+
+    private val exportLogsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val payload = pendingExportJson ?: return@registerForActivityResult
+        if (uri != null) {
+            runCatching {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+        pendingExportJson = null
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        super.onCreate(savedInstanceState)
+
+        summaryPrinter = app.createSummaryPrinter()
+        biometricConfirmer = app.createBiometricConfirmer()
+
+        lifecycleScope.launch {
+            WindowInfoTracker.getOrCreate(this@MainActivity)
+                .windowLayoutInfo(this@MainActivity)
+                .collect { info ->
+                    windowLayoutInfoState.value = info
+                }
+        }
+
+        setContent {
+            val layoutInfo by windowLayoutInfoState.collectAsState()
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            BetterBlueTheme(themePreference = uiState.preferences.themePreference) {
+                BetterBlueApp(
+                    viewModel = viewModel,
+                    windowLayoutInfo = layoutInfo,
+                    onExportLogs = { json ->
+                        pendingExportJson = json
+                        exportLogsLauncher.launch("greenlink_http_logs.json")
+                    },
+                    onPrintSummary = { vehicle, status ->
+                        summaryPrinter.printSummary(this@MainActivity, vehicle, status)
+                    },
+                    onOpenInMaps = { lat, lng, label ->
+                        val intent = Intent(Intent.ACTION_VIEW, buildMapsGeoUri(lat, lng, label))
+                        runCatching { startActivity(intent) }
+                    },
+                    onBiometricConfirm = { title, subtitle, onConfirmed, onUnavailable ->
+                        biometricConfirmer.authenticate(
+                            activity = this@MainActivity,
+                            title = title,
+                            subtitle = subtitle,
+                            onConfirmed = onConfirmed,
+                            onUnavailable = onUnavailable,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onProvideKeyboardShortcuts(
+        data: MutableList<KeyboardShortcutGroup>?,
+        menu: Menu?,
+        deviceId: Int,
+    ) {
+        val navGroup = KeyboardShortcutGroup(
+            "Navigation",
+            listOf(
+                KeyboardShortcutInfo("Vehicle", KeyEvent.KEYCODE_1, KeyEvent.META_CTRL_ON),
+                KeyboardShortcutInfo("Trips", KeyEvent.KEYCODE_2, KeyEvent.META_CTRL_ON),
+                KeyboardShortcutInfo("Settings", KeyEvent.KEYCODE_3, KeyEvent.META_CTRL_ON),
+            ),
+        )
+        val actionsGroup = KeyboardShortcutGroup(
+            "Actions",
+            listOf(
+                KeyboardShortcutInfo("Refresh Vehicle Status", KeyEvent.KEYCODE_R, KeyEvent.META_CTRL_ON),
+                KeyboardShortcutInfo("Refresh Vehicle Status", KeyEvent.KEYCODE_F5, 0),
+                KeyboardShortcutInfo("Keyboard Shortcuts", KeyEvent.KEYCODE_F1, 0),
+            ),
+        )
+        data?.add(navGroup)
+        data?.add(actionsGroup)
+    }
+}
