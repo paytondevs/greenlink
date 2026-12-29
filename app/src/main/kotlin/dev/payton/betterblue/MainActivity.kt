@@ -26,6 +26,7 @@ import dev.payton.betterblue.ui.BetterBlueApp
 import dev.payton.betterblue.ui.BetterBlueViewModel
 import dev.payton.betterblue.ui.WidgetDeepLink
 import dev.payton.betterblue.ui.theme.BetterBlueTheme
+import dev.payton.betterblue.widget.WidgetCommandActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -35,6 +36,8 @@ class MainActivity : FragmentActivity() {
         const val EXTRA_OPEN_CLIMATE_SHEET = "dev.payton.betterblue.EXTRA_OPEN_CLIMATE_SHEET"
         const val EXTRA_OPEN_CHARGING_SHEET = "dev.payton.betterblue.EXTRA_OPEN_CHARGING_SHEET"
         const val EXTRA_TARGET_VIN = "dev.payton.betterblue.EXTRA_TARGET_VIN"
+        const val EXTRA_TARGET_VEHICLE_NAME = "dev.payton.betterblue.EXTRA_TARGET_VEHICLE_NAME"
+        const val EXTRA_ASSISTANT_FEATURE = "dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"
     }
 
     private val app: BetterBlueApplication
@@ -53,6 +56,7 @@ class MainActivity : FragmentActivity() {
             carPhotoProcessor = app.createCarPhotoProcessor(),
             widgetSnapshotStore = app.createWidgetSnapshotStore(),
             widgetRefresher = app.createWidgetRefresher(),
+            shortcutPublisher = app.createShortcutPublisher(),
         )
     }
 
@@ -143,6 +147,40 @@ class MainActivity : FragmentActivity() {
     private fun handleWidgetDeepLink(intent: Intent?) {
         intent ?: return
         val vin = intent.getStringExtra(EXTRA_TARGET_VIN)
+        val feature = intent.getStringExtra(EXTRA_ASSISTANT_FEATURE)?.trim()?.lowercase()
+        if (!feature.isNullOrEmpty()) {
+            intent.removeExtra(EXTRA_ASSISTANT_FEATURE)
+            val vehicleName = intent.getStringExtra(EXTRA_TARGET_VEHICLE_NAME)
+            when (feature) {
+                "lock" -> {
+                    app.enqueueWidgetCommand(vin = vin, commandType = "lock")
+                    if (!vin.isNullOrBlank()) {
+                        pendingDeepLinkState.value = WidgetDeepLink.SelectVehicle(vin = vin)
+                    }
+                }
+                "unlock" -> {
+                    startActivity(
+                        WidgetCommandActivity.createAssistantUnlockIntent(
+                            context = this,
+                            vin = vin,
+                            vehicleName = vehicleName,
+                        ),
+                    )
+                }
+                "climate" -> {
+                    pendingDeepLinkState.value = WidgetDeepLink.OpenClimateSheet(vin = vin)
+                }
+                "charging", "charge" -> {
+                    pendingDeepLinkState.value = WidgetDeepLink.OpenChargingSheet(vin = vin)
+                }
+                "status" -> {
+                    if (!vin.isNullOrBlank()) {
+                        pendingDeepLinkState.value = WidgetDeepLink.SelectVehicle(vin = vin)
+                    }
+                }
+            }
+            return
+        }
         when {
             intent.getBooleanExtra(EXTRA_OPEN_CLIMATE_SHEET, false) -> {
                 pendingDeepLinkState.value = WidgetDeepLink.OpenClimateSheet(vin = vin)

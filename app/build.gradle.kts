@@ -1,10 +1,11 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
+    id("com.google.devtools.ksp")
 }
 
 val localProperties = Properties().apply {
@@ -31,22 +32,20 @@ val appVersionCode: Int = (
     providers.environmentVariable("VERSION_CODE").orNull
         ?: providers.gradleProperty("versionCode").orNull
         ?: localProperties.getProperty("versionCode")
-        ?: "3"
+        ?: "4"
     ).trim().toInt()
 
 android {
     namespace = "dev.payton.betterblue"
-    compileSdk = 35
+    compileSdk = 37
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "dev.payton.betterblue"
         minSdk = 28
-        targetSdk = 35
+        targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersionName
-
-        setProperty("archivesBaseName", "Greenlink")
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -84,10 +83,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
     }
@@ -110,6 +105,20 @@ android {
     }
 }
 
+base {
+    archivesName.set("Greenlink")
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
+ksp {
+    arg("appfunctions:aggregateAppFunctions", "true")
+}
+
 dependencies {
     implementation(project(":betterbluekit-android"))
 
@@ -119,6 +128,9 @@ dependencies {
     testImplementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.core:core-google-shortcuts:1.1.0")
+    implementation("androidx.appfunctions:appfunctions:1.0.0")
+    ksp("androidx.appfunctions:appfunctions-compiler:1.0.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")

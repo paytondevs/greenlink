@@ -7,4 +7,13 @@
     <string name="widget_range_description">Check estimated range, battery or fuel percentage, and live charging status at a glance.</string>
     <string name="widget_range_preview_distance">228 mi</string>
     <string name="widget_range_preview_status">82% · Charging</string>
+    <string name="app_functions_display_description">Lock your car, request verified unlock, check battery and range, and control climate or EV charging.</string>
+    <string name="shortcut_lock_short">Lock car</string>
+    <string name="shortcut_lock_long">Lock vehicle doors</string>
+    <string name="shortcut_unlock_short">Unlock car</string>
+    <string name="shortcut_unlock_long">Verify and unlock vehicle</string>
+    <string name="shortcut_climate_short">Climate</string>
+    <string name="shortcut_climate_long">Open remote climate control</string>
+    <string name="shortcut_charging_short">Charging</string>
+    <string name="shortcut_charging_long">Open EV charging controls</string>
 </resources>

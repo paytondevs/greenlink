@@ -1,6 +1,9 @@
 package dev.payton.betterblue
 
 import android.app.Application
+import dev.payton.betterblue.assistant.AndroidAssistantShortcutPublisher
+import dev.payton.betterblue.assistant.AssistantShortcutPublisher
+import dev.payton.betterblue.assistant.AssistantVehicleController
 import dev.payton.betterblue.bridge.BetterBlueGateway
 import dev.payton.betterblue.bridge.SwiftBetterBlueGateway
 import dev.payton.betterblue.data.AndroidBiometricConfirmer
@@ -35,6 +38,15 @@ open class BetterBlueApplication : Application() {
     open fun createBiometricConfirmer(): BiometricConfirmer = AndroidBiometricConfirmer()
     open fun createWidgetSnapshotStore(): WidgetSnapshotStore = DataStoreWidgetSnapshotStore(applicationContext)
     open fun createWidgetRefresher(): WidgetRefresher = GlanceWidgetRefresher(applicationContext)
+    open fun createShortcutPublisher(): AssistantShortcutPublisher = AndroidAssistantShortcutPublisher(applicationContext)
+    open fun createAssistantVehicleController(): AssistantVehicleController = AssistantVehicleController(
+        gateway = createGateway(),
+        sessionRepository = createSessionRepository(),
+        credentialVault = createCredentialVault(),
+        snapshotStore = createWidgetSnapshotStore(),
+        widgetRefresher = createWidgetRefresher(),
+        locationResolver = createLocationResolver(),
+    )
     open fun enqueueWidgetCommand(vin: String?, commandType: String) {
         WidgetCommandWorker.enqueue(applicationContext, vin, commandType)
     }

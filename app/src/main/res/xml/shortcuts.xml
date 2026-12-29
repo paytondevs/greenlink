@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <capability android:name="actions.intent.OPEN_APP_FEATURE">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.payton.betterblue"
+            android:targetClass="dev.payton.betterblue.MainActivity">
+            <parameter
+                android:name="feature"
+                android:key="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE" />
+        </intent>
+    </capability>
+
+    <shortcut
+        android:shortcutId="static_lock_vehicle"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_lock"
+        android:shortcutShortLabel="@string/shortcut_lock_short"
+        android:shortcutLongLabel="@string/shortcut_lock_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.payton.betterblue"
+            android:targetClass="dev.payton.betterblue.MainActivity">
+            <extra
+                android:name="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"
+                android:value="lock" />
+        </intent>
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="lock" />
+        </capability-binding>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="static_unlock_vehicle"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_unlock"
+        android:shortcutShortLabel="@string/shortcut_unlock_short"
+        android:shortcutLongLabel="@string/shortcut_unlock_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.payton.betterblue"
+            android:targetClass="dev.payton.betterblue.MainActivity">
+            <extra
+                android:name="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"
+                android:value="unlock" />
+        </intent>
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="unlock" />
+        </capability-binding>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="static_climate_control"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_climate"
+        android:shortcutShortLabel="@string/shortcut_climate_short"
+        android:shortcutLongLabel="@string/shortcut_climate_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.payton.betterblue"
+            android:targetClass="dev.payton.betterblue.MainActivity">
+            <extra
+                android:name="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"
+                android:value="climate" />
+        </intent>
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="climate" />
+        </capability-binding>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="static_charging_control"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_charge"
+        android:shortcutShortLabel="@string/shortcut_charging_short"
+        android:shortcutLongLabel="@string/shortcut_charging_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.payton.betterblue"
+            android:targetClass="dev.payton.betterblue.MainActivity">
+            <extra
+                android:name="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"
+                android:value="charging" />
+        </intent>
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="charging" />
+        </capability-binding>
+    </shortcut>
+</shortcuts>

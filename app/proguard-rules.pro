@@ -29,6 +29,7 @@
 -keep class dev.payton.betterblue.bridge.** { *; }
 -keep class dev.payton.betterblue.data.** { *; }
 -keep class dev.payton.betterblue.widget.** { *; }
+-keep class dev.payton.betterblue.assistant.** { *; }
 
 # ML Kit Subject Segmentation
 -dontwarn com.google.mlkit.**

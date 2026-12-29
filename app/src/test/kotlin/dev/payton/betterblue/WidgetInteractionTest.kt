@@ -124,4 +124,69 @@ class WidgetInteractionTest {
             composeRule.onNodeWithTag("climate_sheet").assertIsDisplayed()
         }
     }
+
+    @Test
+    fun widgetCommandActivity_assistantForcedUnlock_promptsBiometricEvenWhenSettingDisabled() {
+        val app = ApplicationProvider.getApplicationContext<TestBetterBlueApplication>()
+        seedSignedInApp(app, biometricToConfirm = false)
+        app.fakeBiometricConfirmer.available = true
+        app.fakeBiometricConfirmer.autoConfirm = true
+
+        val intent = WidgetCommandActivity.createAssistantUnlockIntent(
+            context = app,
+            vin = sampleEvVehicle().vin,
+            vehicleName = "2024 IONIQ 5",
+        )
+
+        ActivityScenario.launch<WidgetCommandActivity>(intent).use {
+            composeRule.waitForIdle()
+            assertTrue(app.fakeBiometricConfirmer.promptTitles.any { it.contains("Unlock") })
+            assertEquals(0, composeRule.onAllNodesWithTag("command_confirm_dialog").fetchSemanticsNodes().size)
+            assertEquals(listOf(sampleEvVehicle().vin to "unlock"), app.enqueuedWidgetCommands)
+        }
+    }
+
+    @Test
+    fun widgetCommandActivity_assistantForcedUnlockCancelled_doesNotDispatchUnlock() {
+        val app = ApplicationProvider.getApplicationContext<TestBetterBlueApplication>()
+        seedSignedInApp(app, biometricToConfirm = false)
+        app.fakeBiometricConfirmer.available = true
+        app.fakeBiometricConfirmer.autoConfirm = false
+
+        val intent = WidgetCommandActivity.createAssistantUnlockIntent(
+            context = app,
+            vin = sampleEvVehicle().vin,
+            vehicleName = "2024 IONIQ 5",
+        )
+
+        ActivityScenario.launch<WidgetCommandActivity>(intent).use {
+            composeRule.waitForIdle()
+            assertTrue(app.fakeBiometricConfirmer.promptTitles.any { it.contains("Unlock") })
+            assertTrue(app.enqueuedWidgetCommands.isEmpty())
+        }
+    }
+
+    @Test
+    fun widgetCommandActivity_assistantForcedUnlock_fallsBackToConfirmDialogWhenNoScreenLock() {
+        val app = ApplicationProvider.getApplicationContext<TestBetterBlueApplication>()
+        seedSignedInApp(app, biometricToConfirm = false)
+        app.fakeBiometricConfirmer.available = false
+
+        val intent = WidgetCommandActivity.createAssistantUnlockIntent(
+            context = app,
+            vin = sampleEvVehicle().vin,
+            vehicleName = "2024 IONIQ 5",
+        )
+
+        ActivityScenario.launch<WidgetCommandActivity>(intent).use {
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag("command_confirm_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("command_confirm_dialog").assertIsDisplayed()
+            assertTrue(app.enqueuedWidgetCommands.isEmpty())
+            composeRule.onNodeWithTag("confirm_command_btn").performClick()
+            composeRule.waitForIdle()
+            assertEquals(listOf(sampleEvVehicle().vin to "unlock"), app.enqueuedWidgetCommands)
+        }
+    }
 }

@@ -2,6 +2,7 @@ package dev.payton.betterblue
 
 import android.app.Activity
 import androidx.fragment.app.FragmentActivity
+import dev.payton.betterblue.assistant.AssistantShortcutPublisher
 import dev.payton.betterblue.bridge.APIErrorDto
 import dev.payton.betterblue.bridge.AuthTokenDto
 import dev.payton.betterblue.bridge.BetterBlueApiException
@@ -461,6 +462,19 @@ class RecordingWidgetRefresher : WidgetRefresher {
     }
 }
 
+class RecordingShortcutPublisher : AssistantShortcutPublisher {
+    val publishedSnapshots = mutableListOf<Pair<List<VehicleDto>, String?>>()
+    var clearCount = 0
+
+    override fun publishForVehicles(vehicles: List<VehicleDto>, activeVin: String?) {
+        publishedSnapshots.add(vehicles to activeVin)
+    }
+
+    override fun clearDynamicShortcuts() {
+        clearCount++
+    }
+}
+
 class TestBetterBlueApplication : BetterBlueApplication() {
     val fakeGateway = FakeBetterBlueGateway()
     val fakeSessions = InMemorySessionRepository()
@@ -472,6 +486,7 @@ class TestBetterBlueApplication : BetterBlueApplication() {
     val fakeBiometricConfirmer = FakeBiometricConfirmer()
     val fakeWidgetStore = InMemoryWidgetSnapshotStore()
     val recordingWidgetRefresher = RecordingWidgetRefresher()
+    val recordingShortcutPublisher = RecordingShortcutPublisher()
     val enqueuedWidgetCommands = mutableListOf<Pair<String?, String>>()
     val enqueuedWidgetRefreshes = mutableListOf<String?>()
 
@@ -485,6 +500,7 @@ class TestBetterBlueApplication : BetterBlueApplication() {
     override fun createBiometricConfirmer(): BiometricConfirmer = fakeBiometricConfirmer
     override fun createWidgetSnapshotStore(): WidgetSnapshotStore = fakeWidgetStore
     override fun createWidgetRefresher(): WidgetRefresher = recordingWidgetRefresher
+    override fun createShortcutPublisher(): AssistantShortcutPublisher = recordingShortcutPublisher
     override fun enqueueWidgetCommand(vin: String?, commandType: String) {
         enqueuedWidgetCommands.add(vin to commandType)
     }
@@ -502,6 +518,17 @@ fun sampleEvVehicle() = VehicleDto(
     generation = 3,
     odometer = DistanceDto(12450.0, "miles"),
     modelYear = 2024,
+)
+
+fun sampleGasVehicle() = VehicleDto(
+    regId = "REG-2",
+    vin = "5NPE34AF0KH000999",
+    model = "Palisade",
+    accountId = "11111111-1111-1111-1111-111111111111",
+    fuelType = "gas",
+    generation = 2,
+    odometer = DistanceDto(31200.0, "miles"),
+    modelYear = 2023,
 )
 
 fun sampleEvStatus() = VehicleStatusDto(

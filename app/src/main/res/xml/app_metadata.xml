@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AppFunctionAppMetadata
+    xmlns:appfn="http://schemas.android.com/apk/androidx.appfunctions"
+    appfn:instructions="Controls and checks connected Hyundai, Kia, and Genesis vehicles in Greenlink: lock doors, request verified unlock, check battery/range/lock status, start or stop climate presets, and start or stop EV charging."
+    appfn:displayDescription="@string/app_functions_display_description" />

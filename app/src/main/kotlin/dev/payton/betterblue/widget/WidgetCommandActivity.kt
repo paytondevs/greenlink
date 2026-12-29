@@ -2,6 +2,7 @@ package dev.payton.betterblue.widget
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -57,6 +58,7 @@ class WidgetCommandActivity : FragmentActivity() {
         resolvedAction = action
         targetVin = intent?.getStringExtra(EXTRA_VIN)
         val intentVehicleName = intent?.getStringExtra(EXTRA_VEHICLE_NAME)
+        val forceVerification = intent?.getBooleanExtra(EXTRA_FORCE_VERIFICATION, false) == true
 
         setContent {
             val state by overlayState.collectAsState()
@@ -103,7 +105,7 @@ class WidgetCommandActivity : FragmentActivity() {
                 ?: vehicle?.model
                 ?: "vehicle"
 
-            if (prefs.biometricToConfirm) {
+            if (prefs.biometricToConfirm || forceVerification) {
                 val copy = confirmationCopyFor(action, vehicleName)
                 app.createBiometricConfirmer().authenticate(
                     activity = this@WidgetCommandActivity,
@@ -151,17 +153,39 @@ class WidgetCommandActivity : FragmentActivity() {
         const val EXTRA_ACTION = "dev.payton.betterblue.widget.EXTRA_ACTION"
         const val EXTRA_VIN = "dev.payton.betterblue.widget.EXTRA_VIN"
         const val EXTRA_VEHICLE_NAME = "dev.payton.betterblue.widget.EXTRA_VEHICLE_NAME"
+        const val EXTRA_FORCE_VERIFICATION = "dev.payton.betterblue.widget.EXTRA_FORCE_VERIFICATION"
 
         fun createIntent(
             context: Context,
             action: PendingConfirmedAction,
             vin: String?,
             vehicleName: String?,
+            forceVerification: Boolean = false,
         ): Intent = Intent(context, WidgetCommandActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
             putExtra(EXTRA_ACTION, action.name)
             putExtra(EXTRA_VIN, vin)
             putExtra(EXTRA_VEHICLE_NAME, vehicleName)
+            putExtra(EXTRA_FORCE_VERIFICATION, forceVerification)
+        }
+
+        /**
+         * Creates an explicit intent for assistant-initiated unlocks that always enforces
+         * biometric/device-credential verification (with a confirmation dialog fallback only
+         * when no lock screen is enrolled), regardless of the in-app Biometric to Confirm toggle.
+         */
+        fun createAssistantUnlockIntent(
+            context: Context,
+            vin: String?,
+            vehicleName: String?,
+        ): Intent = createIntent(
+            context = context,
+            action = PendingConfirmedAction.UNLOCK,
+            vin = vin,
+            vehicleName = vehicleName,
+            forceVerification = true,
+        ).apply {
+            data = Uri.parse("greenlink://verify/unlock/${Uri.encode(vin.orEmpty())}")
         }
     }
 }

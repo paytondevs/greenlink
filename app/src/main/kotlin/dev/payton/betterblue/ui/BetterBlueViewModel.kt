@@ -3,6 +3,7 @@ package dev.payton.betterblue.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import dev.payton.betterblue.assistant.AssistantShortcutPublisher
 import dev.payton.betterblue.bridge.APIErrorDto
 import dev.payton.betterblue.bridge.AuthTokenDto
 import dev.payton.betterblue.bridge.BetterBlueApiException
@@ -226,6 +227,7 @@ class BetterBlueViewModel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val widgetSnapshotStore: WidgetSnapshotStore? = null,
     private val widgetRefresher: WidgetRefresher? = null,
+    private val shortcutPublisher: AssistantShortcutPublisher? = null,
 ) : ViewModel() {
 
     private companion object {
@@ -1497,6 +1499,13 @@ class BetterBlueViewModel(
         withContext(ioDispatcher) {
             runCatching { store.save(payload) }
             runCatching { widgetRefresher?.refreshAll() }
+            runCatching {
+                if (state.isSignedIn) {
+                    shortcutPublisher?.publishForVehicles(state.vehicles, state.selectedVehicle?.vin)
+                } else {
+                    shortcutPublisher?.clearDynamicShortcuts()
+                }
+            }
         }
     }
 
@@ -1591,6 +1600,7 @@ class BetterBlueViewModel(
         private val carPhotoProcessor: CarPhotoProcessor? = null,
         private val widgetSnapshotStore: WidgetSnapshotStore? = null,
         private val widgetRefresher: WidgetRefresher? = null,
+        private val shortcutPublisher: AssistantShortcutPublisher? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T = BetterBlueViewModel(
@@ -1602,6 +1612,7 @@ class BetterBlueViewModel(
             carPhotoProcessor = carPhotoProcessor,
             widgetSnapshotStore = widgetSnapshotStore,
             widgetRefresher = widgetRefresher,
+            shortcutPublisher = shortcutPublisher,
         ) as T
     }
 }
