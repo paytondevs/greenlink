@@ -13,17 +13,19 @@ on:
   workflow_dispatch:
     inputs:
       track:
-        description: 'Google Play track to publish to (defaults to PLAY_TRACK var or internal)'
+        description: 'Google Play track to publish to (default uses PLAY_TRACK var or internal)'
         required: false
+        default: 'default'
         type: choice
         options:
+          - default
           - internal
           - alpha
           - beta
           - production
 
-# A newer push supersedes a build that hasn't finished. Play only applies the upload once the edit is committed,
-# so cancelling an in-progress run leaves nothing behind on Play.
+# A newer push replaces a build that hasn't finished. Play only applies the upload once the whole edit
+# is committed, so cancelling an in-progress run leaves nothing behind on Play.
 concurrency:
   group: android-play-release
   cancel-in-progress: true
@@ -37,6 +39,7 @@ jobs:
     timeout-minutes: 45
     defaults:
       run:
+        # bash -eo pipefail, rather than the plain bash -e an unset shell gets
         shell: bash
     env:
       SWIFT_VERSION: 6.4.4
@@ -61,24 +64,48 @@ jobs:
           fi
 
       # Play takes each version code once, across every track, and only above the highest it has seen.
-      # The run number goes up with every run; ANDROID_VERSION_CODE_OFFSET lifts it above hand-uploaded builds.
-      - name: Set version code
+      # The run number goes up with every run of this file (a re-run keeps its number, so see CI.md
+      # before re-running one that reached Play). ANDROID_VERSION_CODE_OFFSET lifts it above builds
+      # uploaded by hand.
+      - name: Set version code and Play track
         env:
           OFFSET: ${{ vars.ANDROID_VERSION_CODE_OFFSET }}
+          INPUT_TRACK: ${{ inputs.track }}
+          VAR_PLAY_TRACK: ${{ vars.PLAY_TRACK }}
+          VAR_PLAY_STATUS: ${{ vars.PLAY_RELEASE_STATUS }}
         run: |
           offset="${OFFSET:-0}"
           if ! [[ "$offset" =~ ^[0-9]+$ ]]; then
             echo "::error::ANDROID_VERSION_CODE_OFFSET must be a whole number, not \"$offset\". See CI.md."
             exit 1
           fi
-          echo "VERSION_CODE=$((GITHUB_RUN_NUMBER + offset))" >> "$GITHUB_ENV"
-          echo "Version code $((GITHUB_RUN_NUMBER + offset))"
+          version_code=$((GITHUB_RUN_NUMBER + offset))
+          echo "VERSION_CODE=$version_code" >> "$GITHUB_ENV"
+
+          track="${INPUT_TRACK:-}"
+          if [ -z "$track" ] || [ "$track" = "default" ]; then
+            track="${VAR_PLAY_TRACK:-internal}"
+          fi
+          case "$track" in
+            internal|alpha|beta|production) ;;
+            *)
+              echo "::error::PLAY_TRACK must be internal, alpha, beta, or production, not \"$track\". See CI.md."
+              exit 1
+              ;;
+          esac
+          echo "PLAY_TRACK=$track" >> "$GITHUB_ENV"
+
+          status="${VAR_PLAY_STATUS:-completed}"
+          echo "PLAY_STATUS=$status" >> "$GITHUB_ENV"
+
+          echo "Version code: $version_code"
+          echo "Play track: $track (status: $status)"
 
       - name: Checkout Greenlink
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Checkout Swift BetterBlueKit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: paytondevs/BetterBlueKit
           ref: ${{ vars.BETTERBLUEKIT_REF || 'feat/platform-agnostic' }}
@@ -88,71 +115,122 @@ jobs:
         id: bbk
         run: echo "sha=$(git -C BetterBlueKit rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
+      - name: Setup JDK 21
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
+          cache-provider: basic
           cache-read-only: false
 
-      - name: Install Android NDK and CMake
+      - name: Ensure Android NDK and CMake
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" --install "ndk;${ANDROID_NDK_VERSION}" "cmake;${ANDROID_CMAKE_VERSION}"
+          packages=()
+          [ -d "$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" ] || packages+=("ndk;${ANDROID_NDK_VERSION}")
+          [ -d "$ANDROID_HOME/cmake/${ANDROID_CMAKE_VERSION}" ] || packages+=("cmake;${ANDROID_CMAKE_VERSION}")
+          if [ "${#packages[@]}" -gt 0 ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" --install "${packages[@]}"
+          fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
+      # Reuse prebuilt Swift BetterBlueKit Android .so libraries whenever the BetterBlueKit commit
+      # and build script are unchanged, skipping Swift cross-compilation on Android-only pushes.
+      - name: Cache prebuilt Swift BetterBlueKit libraries
+        id: bbk-jnilibs
+        uses: actions/cache@v6
+        with:
+          path: |
+            betterbluekit-android/src/main/jniLibs
+            betterbluekit-android/src/main/cpp/include/betterbluekit_c.h
+          key: bbk-jnilibs-v1-${{ env.SWIFT_VERSION }}-${{ env.ANDROID_NDK_VERSION }}-${{ steps.bbk.outputs.sha }}-${{ hashFiles('scripts/build-swift-android.sh') }}
+
       - name: Cache Swift toolchain & Android SDK
+        if: steps.bbk-jnilibs.outputs.cache-hit != 'true'
         id: swift-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.local/swift
             ~/.swiftpm/swift-sdks
-          key: swift-${{ env.SWIFT_VERSION }}-ubuntu2404-android-ndk-${{ env.ANDROID_NDK_VERSION }}-v1
+          key: swift-${{ env.SWIFT_VERSION }}-android-sdk-${{ runner.os }}-${{ runner.arch }}-v2
 
-      - name: Install Swift ${{ env.SWIFT_VERSION }} & Android SDK
-        if: steps.swift-cache.outputs.cache-hit != 'true'
+      - name: Ensure Swift ${{ env.SWIFT_VERSION }} & Android SDK
+        if: steps.bbk-jnilibs.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.local/swift" "$HOME/.swiftpm/swift-sdks"
-          SWIFT_TAR="swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04.tar.gz"
-          curl -fSL "https://download.swift.org/swift-${SWIFT_VERSION}-release/ubuntu2404/swift-${SWIFT_VERSION}-RELEASE/${SWIFT_TAR}" \
-            -o "$RUNNER_TEMP/${SWIFT_TAR}"
-          tar -xzf "$RUNNER_TEMP/${SWIFT_TAR}" -C "$HOME/.local/swift"
-          ln -sfn "$HOME/.local/swift/swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04" "$HOME/.local/swift/current"
-          rm -f "$RUNNER_TEMP/${SWIFT_TAR}"
 
-          SDK_TAR="swift-${SWIFT_VERSION}-RELEASE_android.artifactbundle.tar.gz"
-          curl -fSL "https://download.swift.org/swift-${SWIFT_VERSION}-release/android-sdk/swift-${SWIFT_VERSION}-RELEASE/${SDK_TAR}" \
-            -o "$RUNNER_TEMP/${SDK_TAR}"
-          tar -xzf "$RUNNER_TEMP/${SDK_TAR}" -C "$HOME/.swiftpm/swift-sdks"
-          rm -f "$RUNNER_TEMP/${SDK_TAR}"
+          if [ -x "$HOME/.local/swift/current/usr/bin/swift" ]; then
+            export PATH="$HOME/.local/swift/current/usr/bin:$PATH"
+            echo "$HOME/.local/swift/current/usr/bin" >> "$GITHUB_PATH"
+          fi
 
-          "$HOME/.swiftpm/swift-sdks/swift-${SWIFT_VERSION}-RELEASE_android.artifactbundle/swift-android/scripts/setup-android-sdk.sh"
+          if ! command -v swift >/dev/null 2>&1 || ! swift --version | grep -q "Swift version ${SWIFT_VERSION}"; then
+            # Match the runner's Ubuntu release (e.g., 26.04 -> ubuntu2604) instead of hardcoding 24.04
+            source /etc/os-release
+            ubuntu_ver="$VERSION_ID"
+            ubuntu_slug="ubuntu${ubuntu_ver//./}"
+            swift_tar="swift-${SWIFT_VERSION}-RELEASE-ubuntu${ubuntu_ver}.tar.gz"
+            curl -fSL "https://download.swift.org/swift-${SWIFT_VERSION}-release/${ubuntu_slug}/swift-${SWIFT_VERSION}-RELEASE/${swift_tar}" \
+              -o "$RUNNER_TEMP/${swift_tar}"
+            tar -xzf "$RUNNER_TEMP/${swift_tar}" -C "$HOME/.local/swift"
+            ln -sfn "$HOME/.local/swift/swift-${SWIFT_VERSION}-RELEASE-ubuntu${ubuntu_ver}" "$HOME/.local/swift/current"
+            rm -f "$RUNNER_TEMP/${swift_tar}"
+            export PATH="$HOME/.local/swift/current/usr/bin:$PATH"
+            echo "$HOME/.local/swift/current/usr/bin" >> "$GITHUB_PATH"
+          fi
 
-      - name: Link Android NDK sysroot for Swift SDK
-        if: steps.swift-cache.outputs.cache-hit == 'true'
-        run: |
-          "$HOME/.swiftpm/swift-sdks/swift-${SWIFT_VERSION}-RELEASE_android.artifactbundle/swift-android/scripts/setup-android-sdk.sh"
+          sdk_bundle="$HOME/.swiftpm/swift-sdks/swift-${SWIFT_VERSION}-RELEASE_android.artifactbundle"
+          if [ ! -d "$sdk_bundle" ]; then
+            sdk_tar="swift-${SWIFT_VERSION}-RELEASE_android.artifactbundle.tar.gz"
+            curl -fSL "https://download.swift.org/swift-${SWIFT_VERSION}-release/android-sdk/swift-${SWIFT_VERSION}-RELEASE/${sdk_tar}" \
+              -o "$RUNNER_TEMP/${sdk_tar}"
+            tar -xzf "$RUNNER_TEMP/${sdk_tar}" -C "$HOME/.swiftpm/swift-sdks"
+            rm -f "$RUNNER_TEMP/${sdk_tar}"
+          fi
 
-      - name: Cache Swift BetterBlueKit Android build
-        uses: actions/cache@v4
+          # Remove any stale clang symlink from a cached SDK before re-linking; setup-android-sdk.sh
+          # uses `ln -sf` without `-n`, which otherwise tries to link inside the root-owned NDK dir.
+          rm -rf "$sdk_bundle/swift-android/swift-resources/usr/lib/swift/clang"
+          "$sdk_bundle/swift-android/scripts/setup-android-sdk.sh"
+
+          which swift
+          swift --version
+          swift sdk list | grep -qxF "swift-${SWIFT_VERSION}-RELEASE_android"
+
+      - name: Cache SwiftPM BetterBlueKit build
+        if: steps.bbk-jnilibs.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
         with:
           path: ~/.cache/projects/BetterBlueKit-android
-          key: bbk-android-swift-${{ env.SWIFT_VERSION }}-${{ steps.bbk.outputs.sha }}
+          key: bbk-android-swift-${{ env.SWIFT_VERSION }}-${{ env.ANDROID_NDK_VERSION }}-${{ steps.bbk.outputs.sha }}
           restore-keys: |
-            bbk-android-swift-${{ env.SWIFT_VERSION }}-
+            bbk-android-swift-${{ env.SWIFT_VERSION }}-${{ env.ANDROID_NDK_VERSION }}-
 
       - name: Cross-compile Swift BetterBlueKit for Android
+        if: steps.bbk-jnilibs.outputs.cache-hit != 'true'
         env:
           BETTERBLUEKIT_DIR: ${{ github.workspace }}/BetterBlueKit
         run: |
+          export SWIFT_SDK_BUNDLE="$HOME/.swiftpm/swift-sdks/swift-${SWIFT_VERSION}-RELEASE_android.artifactbundle"
+          export SWIFT_SDK_ID="swift-${SWIFT_VERSION}-RELEASE_android"
           chmod +x scripts/build-swift-android.sh
           ./scripts/build-swift-android.sh
+
+      - name: Verify native Swift libraries
+        run: |
+          for abi in arm64-v8a x86_64; do
+            lib="betterbluekit-android/src/main/jniLibs/$abi/libBetterBlueKitC.so"
+            if [ ! -f "$lib" ]; then
+              echo "::error::Missing native library: $lib"
+              exit 1
+            fi
+          done
 
       - name: Run unit tests & lint
         run: ./gradlew testDebugUnitTest lintDebug
@@ -160,24 +238,26 @@ jobs:
       - name: Restore signing key
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/upload.jks"
+        run: printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/upload.jks"
 
-      - name: Build signed release bundle
+      - name: Build release bundle
         env:
           GREENLINK_KEYSTORE_FILE: ${{ runner.temp }}/upload.jks
           GREENLINK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           GREENLINK_KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'upload' }}
+          # A PKCS12 keystore's key shares the store's password unless ANDROID_KEY_PASSWORD overrides it
           GREENLINK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           ./gradlew :app:bundleRelease
-          # Without a keystore the build still succeeds unsigned, which Play rejects.
-          # jarsigner exits 0 either way, so check its exact output.
+          # Without a keystore the build still passes, writing an unsigned bundle under the same name
+          # that Play won't take. jarsigner exits 0 either way, so read what it says.
           verified=$(jarsigner -verify "$AAB")
           grep -qxF 'jar verified.' <<< "$verified" || { echo "::error::$AAB isn't signed"; exit 1; }
 
-      # Kept on the workflow run for 7 days so a bundle + R8 mapping can be downloaded or uploaded manually if needed
+      # Kept on the run too, so a build can still be uploaded to Play by hand if the upload step fails,
+      # with the R8 mapping for reading obfuscated stack traces.
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: greenlink-android-${{ env.VERSION_CODE }}
           path: |
@@ -186,13 +266,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # Play's "What's new" notes shown to testers/users (500-byte limit per locale)
+      # Play's "What's new", which testers see on the app's store page. Play allows 500 characters per language.
       - name: Write release notes
         env:
+          # Counts bytes, not characters, so multi-byte text like "•" can only make the notes shorter than the limit
           LC_ALL: C
         run: |
           subjects="$RUNNER_TEMP/subjects.txt"
           : > "$subjects"
+          # The pushed commits' subjects, leaving out merge commits (a merged PR's own commits are listed)
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             jq -r '.commits[].message | split("\n")[0] | select(startswith("Merge ") | not) | "• " + .' \
               "$GITHUB_EVENT_PATH" > "$subjects"
@@ -202,6 +284,7 @@ jobs:
           footer=$(printf '%s, build %s\n%s/%s/commit/%s' "${GITHUB_SHA::7}" "$VERSION_CODE" \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA")
           more='• …'
+          # Room for whole subject lines, after the footer, the blank line before it and a "• …" line for any left out
           room=$((500 - ${#footer} - 1 - ${#more} - 1))
           body=""
           while IFS= read -r line; do
@@ -210,6 +293,7 @@ jobs:
           done < "$subjects"
 
           mkdir -p "$RUNNER_TEMP/whatsnew"
+          # en-US, the store listing's default language
           printf '%s\n%s' "$body" "$footer" > "$RUNNER_TEMP/whatsnew/whatsnew-en-US"
           cat "$RUNNER_TEMP/whatsnew/whatsnew-en-US"; echo
 
@@ -218,9 +302,10 @@ jobs:
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
-          packageName: dev.payton.betterblue
+          packageName: dev.payton.greenlink
           releaseFiles: app/build/outputs/bundle/release/Greenlink-release.aab
-          tracks: ${{ inputs.track || vars.PLAY_TRACK || 'internal' }}
-          status: completed
+          tracks: ${{ env.PLAY_TRACK }}
+          status: ${{ env.PLAY_STATUS }}
           whatsNewDirectory: ${{ runner.temp }}/whatsnew
+          # So crashes in Play Console's Android vitals show readable stack traces
           mappingFile: app/build/outputs/mapping/release/mapping.txt

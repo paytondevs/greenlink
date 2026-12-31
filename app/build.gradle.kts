@@ -41,7 +41,7 @@ android {
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
-        applicationId = "dev.payton.betterblue"
+        applicationId = "dev.payton.greenlink"
         minSdk = 28
         targetSdk = 36
         versionCode = appVersionCode

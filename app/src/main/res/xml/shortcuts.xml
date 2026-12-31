@@ -4,7 +4,7 @@
     <capability android:name="actions.intent.OPEN_APP_FEATURE">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="dev.payton.betterblue"
+            android:targetPackage="dev.payton.greenlink"
             android:targetClass="dev.payton.betterblue.MainActivity">
             <parameter
                 android:name="feature"
@@ -20,7 +20,7 @@
         android:shortcutLongLabel="@string/shortcut_lock_long">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="dev.payton.betterblue"
+            android:targetPackage="dev.payton.greenlink"
             android:targetClass="dev.payton.betterblue.MainActivity">
             <extra
                 android:name="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"
@@ -41,7 +41,7 @@
         android:shortcutLongLabel="@string/shortcut_unlock_long">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="dev.payton.betterblue"
+            android:targetPackage="dev.payton.greenlink"
             android:targetClass="dev.payton.betterblue.MainActivity">
             <extra
                 android:name="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"
@@ -62,7 +62,7 @@
         android:shortcutLongLabel="@string/shortcut_climate_long">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="dev.payton.betterblue"
+            android:targetPackage="dev.payton.greenlink"
             android:targetClass="dev.payton.betterblue.MainActivity">
             <extra
                 android:name="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"
@@ -83,7 +83,7 @@
         android:shortcutLongLabel="@string/shortcut_charging_long">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="dev.payton.betterblue"
+            android:targetPackage="dev.payton.greenlink"
             android:targetClass="dev.payton.betterblue.MainActivity">
             <extra
                 android:name="dev.payton.betterblue.EXTRA_ASSISTANT_FEATURE"

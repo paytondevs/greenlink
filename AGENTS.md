@@ -1,7 +1,7 @@
 # Greenlink — Antigravity Project Instructions
 
 ## Overview
-- **App Name**: Greenlink (`applicationId = "dev.payton.betterblue"` — **keep this unchanged** so APK installs update in-place without clearing saved accounts or custom vehicle photos).
+- **App Name**: Greenlink (`applicationId = "dev.payton.greenlink"` — **keep this unchanged** so Play Store and APK installs update in-place without clearing saved accounts or custom vehicle photos).
 - **Architecture**: Jetpack Compose Android app (`app/`) backed by the real native Swift [`BetterBlueKit`](https://github.com/paytondevs/BetterBlueKit/tree/feat/platform-agnostic) library (`../BetterBlueKit`) compiled for `arm64-v8a` and `x86_64` via C-ABI + JNI (`betterbluekit-android/`).
 - **Repo**: `https://github.com/paytondevs/greenlink` (`main`).
 
