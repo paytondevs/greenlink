@@ -1,6 +1,8 @@
 package dev.payton.betterblue
 
+import dev.payton.betterblue.bridge.APIErrorDto
 import dev.payton.betterblue.bridge.AuthTokenDto
+import dev.payton.betterblue.bridge.BetterBlueApiException
 import dev.payton.betterblue.bridge.Brand
 import dev.payton.betterblue.bridge.BridgeEvent
 import dev.payton.betterblue.bridge.ClimateOptionsDto
@@ -9,8 +11,12 @@ import dev.payton.betterblue.bridge.Region
 import dev.payton.betterblue.bridge.TemperatureDto
 import dev.payton.betterblue.bridge.VehicleCommandDto
 import dev.payton.betterblue.data.AccountCredentials
+import dev.payton.betterblue.data.AppPreferences
+import dev.payton.betterblue.data.CachedAccountSnapshot
+import dev.payton.betterblue.data.CachedAddress
 import dev.payton.betterblue.data.ClimatePreset
 import dev.payton.betterblue.data.DistanceDisplayUnit
+import dev.payton.betterblue.data.LaunchCacheSnapshot
 import dev.payton.betterblue.data.MaskBrushAction
 import dev.payton.betterblue.data.MaskBrushStroke
 import dev.payton.betterblue.data.NormalizedCropRect
@@ -24,11 +30,17 @@ import dev.payton.betterblue.data.viewportPointToNormalizedImage
 import dev.payton.betterblue.ui.AppSection
 import dev.payton.betterblue.ui.BetterBlueViewModel
 import dev.payton.betterblue.ui.LogFilter
+import dev.payton.betterblue.ui.OnboardingStep
+import dev.payton.betterblue.widget.WidgetStateSnapshot
+import dev.payton.betterblue.widget.WidgetVehicleSnapshot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -475,5 +487,626 @@ class BetterBlueViewModelTest {
         advanceUntilIdle()
         assertEquals("unlocked", viewModel.uiState.value.selectedStatus?.lockStatus)
         assertNotNull(viewModel.uiState.value.errorCard)
+    }
+
+    @Test
+    fun cachedLaunch_hydratesVehiclePageOnFrameZero_neverFlashesOnboarding_andSkipsRedundantCalls() = runTest {
+        val nowMs = 1_800_000_000_000L
+        val localGateway = FakeBetterBlueGateway()
+        val localSessions = InMemorySessionRepository()
+        val localVault = FakeCredentialVault()
+        val localLocation = FakeLocationResolver()
+        val localNetwork = FakeNetworkMonitor(true)
+
+        val ciphertext = localVault.encrypt(AccountCredentials("savedPass", "9999"))
+        val initialEncrypts = localVault.encryptCalls
+        val vehicle = sampleEvVehicle()
+        val cachedStatus = sampleEvStatus().copy(lastUpdatedMs = nowMs - 60_000L)
+        val acctKey = StoredAccount.keyFor(Brand.HYUNDAI, Region.USA, "auto@example.com")
+        val acct = StoredAccount(
+            accountKey = acctKey,
+            brand = Brand.HYUNDAI,
+            region = Region.USA,
+            username = "auto@example.com",
+            staySignedIn = true,
+            encryptedCredentials = ciphertext,
+            deviceId = "DEV-EXIST",
+            authToken = AuthTokenDto("tok-valid", "ref-valid", (nowMs + 3_600_000L).toDouble()),
+        )
+        localSessions.upsertAccount(acct, makeActive = true)
+
+        val launchCache = InMemoryLaunchCacheStore(
+            LaunchCacheSnapshot(
+                activeAccountKey = acctKey,
+                preferences = AppPreferences(themePreference = ThemePreference.DARK),
+                accounts = mapOf(
+                    acctKey to CachedAccountSnapshot(
+                        accountKey = acctKey,
+                        brand = Brand.HYUNDAI,
+                        region = Region.USA,
+                        username = "auto@example.com",
+                        staySignedIn = true,
+                        hasPersistentAuth = true,
+                        authTokenExpiresAtMs = nowMs + 3_600_000L,
+                        vehicles = listOf(vehicle),
+                        selectedVin = vehicle.vin,
+                        vehiclesUpdatedAtMs = nowMs - 10_000L,
+                        statusesByVin = mapOf(vehicle.vin to cachedStatus),
+                        addressesByVin = mapOf(
+                            vehicle.vin to CachedAddress(
+                                address = "1600 Amphitheatre Pkwy, Mountain View",
+                                latitude = cachedStatus.location.latitude,
+                                longitude = cachedStatus.location.longitude,
+                            ),
+                        ),
+                        tripsByVin = mapOf(vehicle.vin to listOf(sampleEvTrip())),
+                        optionalFeatures = setOf("evTripSummary", "surroundView"),
+                    ),
+                ),
+            ),
+        )
+
+        val cachedVm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = localNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+
+        // Frame 0 assertions BEFORE any coroutine runs!
+        val frame0 = cachedVm.uiState.value
+        assertFalse(frame0.isBootstrapping)
+        assertFalse(frame0.showOnboarding)
+        assertTrue(frame0.isSignedIn)
+        assertEquals(ThemePreference.DARK, frame0.preferences.themePreference)
+        assertEquals("IONIQ 5", frame0.selectedVehicle?.model)
+        assertEquals(82.0, frame0.selectedStatus?.evStatus?.evRange?.percentage ?: 0.0, 0.01)
+        assertEquals("1600 Amphitheatre Pkwy, Mountain View", frame0.selectedAddress)
+        assertEquals(1, frame0.selectedTrips.size)
+        assertTrue(frame0.supportsEvTrips)
+
+        // Record EVERY emission through full background sync
+        val observedStates = mutableListOf(frame0)
+        val collectJob = backgroundScope.launch {
+            cachedVm.uiState.collect { observedStates.add(it) }
+        }
+
+        advanceUntilIdle()
+        collectJob.cancel()
+
+        // Never flashed onboarding, never emptied vehicles, never showed noisy Connecting/Signing-in banners
+        assertTrue("showOnboarding must never flash true", observedStates.none { it.showOnboarding })
+        assertTrue("vehicles must never empty during cached launch", observedStates.all { it.vehicles.isNotEmpty() })
+        assertTrue("statusBanner must stay silent on auto-resume", observedStates.all { it.statusBanner == null })
+
+        // Skipped redundant encryption, skipped login (reused valid token), skipped fetchVehicles (<6h TTL),
+        // and skipped Geocoder (within 50m proximity cache)
+        assertEquals(initialEncrypts, localVault.encryptCalls)
+        assertEquals(0, localGateway.loginCalls)
+        assertEquals(0, localGateway.fetchVehiclesCalls)
+        assertEquals(1, localGateway.fetchStatusCalls)
+        assertEquals(0, localLocation.resolveCalls)
+        assertTrue(cachedVm.uiState.value.isLiveConnected)
+    }
+
+    @Test
+    fun firstUpgradeLaunch_hydratesFromWidgetSnapshotBeforeNetworkAndNeverFlashesOnboarding() = runTest {
+        val nowMs = 1_800_000_000_000L
+        val localGateway = FakeBetterBlueGateway()
+        val localSessions = InMemorySessionRepository()
+        val localVault = FakeCredentialVault()
+        val localLocation = FakeLocationResolver()
+        val localNetwork = FakeNetworkMonitor(true)
+
+        val ciphertext = localVault.encrypt(AccountCredentials("savedPass", "9999"))
+        val vehicle = sampleEvVehicle()
+        val widgetStatus = sampleEvStatus().copy(lastUpdatedMs = nowMs - 5_000L, lockStatus = "unlocked")
+        val acctKey = StoredAccount.keyFor(Brand.HYUNDAI, Region.USA, "upgrade@example.com")
+        localSessions.upsertAccount(
+            StoredAccount(
+                accountKey = acctKey,
+                brand = Brand.HYUNDAI,
+                region = Region.USA,
+                username = "upgrade@example.com",
+                staySignedIn = true,
+                encryptedCredentials = ciphertext,
+                deviceId = "DEV-UPG",
+                authToken = AuthTokenDto("tok-valid", "ref-valid", (nowMs + 3_600_000L).toDouble()),
+            ),
+            makeActive = true,
+        )
+
+        val widgetStore = InMemoryWidgetSnapshotStore(
+            WidgetStateSnapshot(
+                isSignedIn = true,
+                activeAccountKey = acctKey,
+                activeVin = vehicle.vin,
+                vehicles = listOf(WidgetVehicleSnapshot.from(acctKey, vehicle, widgetStatus, widgetStatus.lastUpdatedMs)),
+            ),
+        )
+        val launchCache = InMemoryLaunchCacheStore(initial = null)
+        val vehiclesGate = CompletableDeferred<Unit>()
+        localGateway.fetchVehiclesGate = vehiclesGate
+
+        val vm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = localNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            widgetSnapshotStore = widgetStore,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+
+        val observed = mutableListOf(vm.uiState.value)
+        val collectJob = backgroundScope.launch { vm.uiState.collect { observed.add(it) } }
+
+        runCurrent()
+        // Even while fetchVehicles is still suspended, vehicle & status are ALREADY hydrated from WidgetSnapshotStore!
+        assertFalse(vm.uiState.value.isBootstrapping)
+        assertFalse(vm.uiState.value.showOnboarding)
+        assertEquals("IONIQ 5", vm.uiState.value.selectedVehicle?.model)
+        assertTrue(launchCache.saveCount >= 1)
+
+        vehiclesGate.complete(Unit)
+        advanceUntilIdle()
+        collectJob.cancel()
+
+        assertTrue("showOnboarding must never flash true on upgrade launch", observed.none { it.showOnboarding })
+    }
+
+    @Test
+    fun earlyCommandTap_duringBackgroundRestore_appliesOptimisticallyAndDispatchesOnceSessionReady() = runTest {
+        val nowMs = 1_800_000_000_000L
+        val localGateway = FakeBetterBlueGateway()
+        val localSessions = InMemorySessionRepository()
+        val localVault = FakeCredentialVault()
+        val localLocation = FakeLocationResolver()
+        val localNetwork = FakeNetworkMonitor(true)
+
+        val ciphertext = localVault.encrypt(AccountCredentials("savedPass", "9999"))
+        val vehicle = sampleEvVehicle()
+        val cachedStatus = sampleEvStatus().copy(lockStatus = "unlocked", lastUpdatedMs = nowMs - 30_000L)
+        val acctKey = StoredAccount.keyFor(Brand.HYUNDAI, Region.USA, "fast@example.com")
+        // Expired access token forces background login()
+        localSessions.upsertAccount(
+            StoredAccount(
+                accountKey = acctKey,
+                brand = Brand.HYUNDAI,
+                region = Region.USA,
+                username = "fast@example.com",
+                staySignedIn = true,
+                encryptedCredentials = ciphertext,
+                deviceId = "DEV-FAST",
+                authToken = AuthTokenDto("tok-expired", "ref-1", (nowMs - 10_000L).toDouble()),
+            ),
+            makeActive = true,
+        )
+        val launchCache = InMemoryLaunchCacheStore(
+            LaunchCacheSnapshot(
+                activeAccountKey = acctKey,
+                accounts = mapOf(
+                    acctKey to CachedAccountSnapshot(
+                        accountKey = acctKey,
+                        brand = Brand.HYUNDAI,
+                        region = Region.USA,
+                        username = "fast@example.com",
+                        staySignedIn = true,
+                        hasPersistentAuth = true,
+                        vehicles = listOf(vehicle),
+                        selectedVin = vehicle.vin,
+                        vehiclesUpdatedAtMs = nowMs - 5_000L,
+                        statusesByVin = mapOf(vehicle.vin to cachedStatus),
+                    ),
+                ),
+            ),
+        )
+
+        val loginGate = CompletableDeferred<Unit>()
+        localGateway.loginGate = loginGate
+
+        val vm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = localNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+
+        runCurrent()
+        assertTrue(vm.uiState.value.isRestoringSession)
+        assertFalse(vm.uiState.value.isLiveConnected)
+
+        // User taps Lock IMMEDIATELY while background login is still suspended
+        vm.sendCommand(VehicleCommandDto.lock(), "Lock")
+        runCurrent()
+        assertEquals("locked", vm.uiState.value.selectedStatus?.lockStatus)
+        assertEquals("lock", vm.uiState.value.activeCommandType)
+        assertTrue(localGateway.sentCommands.isEmpty())
+
+        // Background login finishes -> queued Lock command dispatches cleanly!
+        loginGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("lock"), localGateway.sentCommands.map { it.type })
+        assertNull(vm.uiState.value.activeCommandType)
+        assertEquals("locked", vm.uiState.value.selectedStatus?.lockStatus)
+    }
+
+    @Test
+    fun offlineCachedLaunch_staysOnVehiclePage_andAutoReconnectsWhenOnline() = runTest {
+        val nowMs = 1_800_000_000_000L
+        val localGateway = FakeBetterBlueGateway()
+        val localSessions = InMemorySessionRepository()
+        val localVault = FakeCredentialVault()
+        val localLocation = FakeLocationResolver()
+        val offlineNetwork = FakeNetworkMonitor(initialOnline = false)
+
+        val ciphertext = localVault.encrypt(AccountCredentials("savedPass", "9999"))
+        val vehicle = sampleEvVehicle()
+        val cachedStatus = sampleEvStatus().copy(lastUpdatedMs = nowMs - 60_000L)
+        val acctKey = StoredAccount.keyFor(Brand.HYUNDAI, Region.USA, "offline@example.com")
+        localSessions.upsertAccount(
+            StoredAccount(
+                accountKey = acctKey,
+                brand = Brand.HYUNDAI,
+                region = Region.USA,
+                username = "offline@example.com",
+                staySignedIn = true,
+                encryptedCredentials = ciphertext,
+                deviceId = "DEV-OFF",
+                authToken = AuthTokenDto("tok-valid", "ref-valid", (nowMs + 3_600_000L).toDouble()),
+            ),
+            makeActive = true,
+        )
+        val launchCache = InMemoryLaunchCacheStore(
+            LaunchCacheSnapshot(
+                activeAccountKey = acctKey,
+                accounts = mapOf(
+                    acctKey to CachedAccountSnapshot(
+                        accountKey = acctKey,
+                        brand = Brand.HYUNDAI,
+                        region = Region.USA,
+                        username = "offline@example.com",
+                        staySignedIn = true,
+                        hasPersistentAuth = true,
+                        authTokenExpiresAtMs = nowMs + 3_600_000L,
+                        vehicles = listOf(vehicle),
+                        selectedVin = vehicle.vin,
+                        vehiclesUpdatedAtMs = nowMs - 10_000L,
+                        statusesByVin = mapOf(vehicle.vin to cachedStatus),
+                    ),
+                ),
+            ),
+        )
+
+        val vm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = offlineNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+        advanceUntilIdle()
+
+        // Calmly shows cached vehicle page offline with zero sign-in flash and zero error card
+        assertFalse(vm.uiState.value.showOnboarding)
+        assertTrue(vm.uiState.value.isSignedIn)
+        assertFalse(vm.uiState.value.isLiveConnected)
+        assertEquals("IONIQ 5", vm.uiState.value.selectedVehicle?.model)
+        assertNull(vm.uiState.value.errorCard)
+        assertEquals(0, localGateway.fetchStatusCalls)
+
+        // Connectivity returns -> automatically reconnects & refreshes status!
+        offlineNetwork.setOnline(true)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isLiveConnected)
+        assertEquals(1, localGateway.fetchStatusCalls)
+    }
+
+    @Test
+    fun reusedTokenRejectedByServer_transparentlyReLogsInAndRefreshesStatus() = runTest {
+        val nowMs = 1_800_000_000_000L
+        val localGateway = FakeBetterBlueGateway()
+        val localSessions = InMemorySessionRepository()
+        val localVault = FakeCredentialVault()
+        val localLocation = FakeLocationResolver()
+        val localNetwork = FakeNetworkMonitor(true)
+
+        val ciphertext = localVault.encrypt(AccountCredentials("savedPass", "9999"))
+        val vehicle = sampleEvVehicle()
+        val acctKey = StoredAccount.keyFor(Brand.HYUNDAI, Region.USA, "revoked@example.com")
+        localSessions.upsertAccount(
+            StoredAccount(
+                accountKey = acctKey,
+                brand = Brand.HYUNDAI,
+                region = Region.USA,
+                username = "revoked@example.com",
+                staySignedIn = true,
+                encryptedCredentials = ciphertext,
+                deviceId = "DEV-REV",
+                authToken = AuthTokenDto("tok-revoked", "ref-1", (nowMs + 3_600_000L).toDouble()),
+            ),
+            makeActive = true,
+        )
+        val launchCache = InMemoryLaunchCacheStore(
+            LaunchCacheSnapshot(
+                activeAccountKey = acctKey,
+                accounts = mapOf(
+                    acctKey to CachedAccountSnapshot(
+                        accountKey = acctKey,
+                        brand = Brand.HYUNDAI,
+                        region = Region.USA,
+                        username = "revoked@example.com",
+                        staySignedIn = true,
+                        hasPersistentAuth = true,
+                        authTokenExpiresAtMs = nowMs + 3_600_000L,
+                        vehicles = listOf(vehicle),
+                        selectedVin = vehicle.vin,
+                        vehiclesUpdatedAtMs = nowMs - 10_000L,
+                        statusesByVin = mapOf(vehicle.vin to sampleEvStatus()),
+                    ),
+                ),
+            ),
+        )
+        localGateway.failNextStatusWithError = BetterBlueApiException(
+            APIErrorDto(message = "Session revoked", errorType = "invalidVehicleSession"),
+        )
+
+        val vm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = localNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+        advanceUntilIdle()
+
+        assertEquals(1, localGateway.loginCalls)
+        assertEquals(2, localGateway.fetchStatusCalls)
+        assertEquals("access-live-1", vm.uiState.value.authToken?.accessToken)
+        assertFalse(vm.uiState.value.showOnboarding)
+        assertNull(vm.uiState.value.errorCard)
+    }
+
+    @Test
+    fun staleCachedVehicleFallback_refreshesVehicleListWhenStatusFails() = runTest {
+        val nowMs = 1_800_000_000_000L
+        val localGateway = FakeBetterBlueGateway()
+        val localSessions = InMemorySessionRepository()
+        val localVault = FakeCredentialVault()
+        val localLocation = FakeLocationResolver()
+        val localNetwork = FakeNetworkMonitor(true)
+
+        val ciphertext = localVault.encrypt(AccountCredentials("savedPass", "9999"))
+        val vehicle = sampleEvVehicle()
+        val acctKey = StoredAccount.keyFor(Brand.HYUNDAI, Region.USA, "staleveh@example.com")
+        localSessions.upsertAccount(
+            StoredAccount(
+                accountKey = acctKey,
+                brand = Brand.HYUNDAI,
+                region = Region.USA,
+                username = "staleveh@example.com",
+                staySignedIn = true,
+                encryptedCredentials = ciphertext,
+                deviceId = "DEV-STALE",
+                authToken = AuthTokenDto("tok-valid", "ref-1", (nowMs + 3_600_000L).toDouble()),
+            ),
+            makeActive = true,
+        )
+        val launchCache = InMemoryLaunchCacheStore(
+            LaunchCacheSnapshot(
+                activeAccountKey = acctKey,
+                accounts = mapOf(
+                    acctKey to CachedAccountSnapshot(
+                        accountKey = acctKey,
+                        brand = Brand.HYUNDAI,
+                        region = Region.USA,
+                        username = "staleveh@example.com",
+                        staySignedIn = true,
+                        hasPersistentAuth = true,
+                        authTokenExpiresAtMs = nowMs + 3_600_000L,
+                        vehicles = listOf(vehicle),
+                        selectedVin = vehicle.vin,
+                        vehiclesUpdatedAtMs = nowMs - 10_000L,
+                        statusesByVin = mapOf(vehicle.vin to sampleEvStatus()),
+                    ),
+                ),
+            ),
+        )
+        localGateway.failNextStatusWithError = BetterBlueApiException(
+            APIErrorDto(message = "Vehicle key rotated", errorType = "general"),
+        )
+
+        val vm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = localNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+        advanceUntilIdle()
+
+        assertEquals(1, localGateway.fetchVehiclesCalls)
+        assertEquals(2, localGateway.fetchStatusCalls)
+        assertNull(vm.uiState.value.errorCard)
+    }
+
+    @Test
+    fun signOut_purgesLaunchCache_soNextLaunchOpensDirectlyToSignInStep2() = runTest {
+        val nowMs = 1_800_000_000_000L
+        val localGateway = FakeBetterBlueGateway()
+        val localSessions = InMemorySessionRepository()
+        val localVault = FakeCredentialVault()
+        val localLocation = FakeLocationResolver()
+        val localNetwork = FakeNetworkMonitor(true)
+        val launchCache = InMemoryLaunchCacheStore()
+        val vm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = localNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+        advanceUntilIdle()
+
+        vm.updateUsername("owner@example.com")
+        vm.updatePassword("s3cret")
+        vm.updatePin("1234")
+        vm.signIn()
+        advanceUntilIdle()
+        assertTrue(launchCache.snapshot?.activeAccount?.vehicles?.isNotEmpty() == true)
+
+        vm.signOut()
+        advanceUntilIdle()
+        assertTrue(launchCache.snapshot?.activeAccount?.vehicles?.isEmpty() == true)
+        assertFalse(launchCache.snapshot?.activeAccount?.canAutoResume(nowMs) == true)
+
+        // Next cold launch opens straight to Step 2 with zero Vehicle Page flash
+        val nextVm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = localNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+        val frame0 = nextVm.uiState.value
+        assertFalse(frame0.isBootstrapping)
+        assertTrue(frame0.showOnboarding)
+        assertEquals(OnboardingStep.ENTER_CREDENTIALS, frame0.onboardingStep)
+        assertEquals("owner@example.com", frame0.username)
+        assertTrue(frame0.vehicles.isEmpty())
+    }
+
+    @Test
+    fun switchAccount_immediatelyHydratesTargetAccountCacheBeforeNetworkCompletes() = runTest {
+        val nowMs = 1_800_000_000_000L
+        val localGateway = FakeBetterBlueGateway()
+        val localSessions = InMemorySessionRepository()
+        val localVault = FakeCredentialVault()
+        val localLocation = FakeLocationResolver()
+        val localNetwork = FakeNetworkMonitor(true)
+
+        val ev = sampleEvVehicle()
+        val gas = sampleGasVehicle()
+        val key1 = StoredAccount.keyFor(Brand.HYUNDAI, Region.USA, "acct1@example.com")
+        val key2 = StoredAccount.keyFor(Brand.KIA, Region.USA, "acct2@example.com")
+        val enc1 = localVault.encrypt(AccountCredentials("p1", "1111"))
+        val enc2 = localVault.encrypt(AccountCredentials("p2", "2222"))
+
+        localSessions.upsertAccount(
+            StoredAccount(
+                accountKey = key1,
+                brand = Brand.HYUNDAI,
+                region = Region.USA,
+                username = "acct1@example.com",
+                staySignedIn = true,
+                encryptedCredentials = enc1,
+                deviceId = "DEV-1",
+                authToken = AuthTokenDto("tok-1", "ref-1", (nowMs + 3_600_000L).toDouble()),
+            ),
+            makeActive = true,
+        )
+        localSessions.upsertAccount(
+            StoredAccount(
+                accountKey = key2,
+                brand = Brand.KIA,
+                region = Region.USA,
+                username = "acct2@example.com",
+                staySignedIn = true,
+                encryptedCredentials = enc2,
+                deviceId = "DEV-2",
+                authToken = AuthTokenDto("tok-2", "ref-2", (nowMs - 10_000L).toDouble()),
+            ),
+            makeActive = false,
+        )
+
+        val launchCache = InMemoryLaunchCacheStore(
+            LaunchCacheSnapshot(
+                activeAccountKey = key1,
+                accounts = mapOf(
+                    key1 to CachedAccountSnapshot(
+                        accountKey = key1,
+                        brand = Brand.HYUNDAI,
+                        region = Region.USA,
+                        username = "acct1@example.com",
+                        staySignedIn = true,
+                        hasPersistentAuth = true,
+                        authTokenExpiresAtMs = nowMs + 3_600_000L,
+                        vehicles = listOf(ev),
+                        selectedVin = ev.vin,
+                        vehiclesUpdatedAtMs = nowMs - 5_000L,
+                    ),
+                    key2 to CachedAccountSnapshot(
+                        accountKey = key2,
+                        brand = Brand.KIA,
+                        region = Region.USA,
+                        username = "acct2@example.com",
+                        staySignedIn = true,
+                        hasPersistentAuth = true,
+                        vehicles = listOf(gas),
+                        selectedVin = gas.vin,
+                        vehiclesUpdatedAtMs = nowMs - 5_000L,
+                    ),
+                ),
+            ),
+        )
+
+        val vm = BetterBlueViewModel(
+            gateway = localGateway,
+            sessionRepository = localSessions,
+            credentialVault = localVault,
+            locationResolver = localLocation,
+            networkMonitor = localNetwork,
+            carPhotoProcessor = carPhotos,
+            ioDispatcher = testDispatcher,
+            launchCacheStore = launchCache,
+            nowProvider = { nowMs },
+        )
+        advanceUntilIdle()
+        assertEquals("IONIQ 5", vm.uiState.value.selectedVehicle?.model)
+
+        // Hold login on account 2 so we prove the cached Palisade appears immediately on switch
+        val loginGate = CompletableDeferred<Unit>()
+        localGateway.loginGate = loginGate
+        vm.switchAccount(key2)
+        runCurrent()
+
+        assertFalse(vm.uiState.value.showOnboarding)
+        assertEquals("Palisade", vm.uiState.value.selectedVehicle?.model)
+
+        loginGate.complete(Unit)
+        advanceUntilIdle()
     }
 }

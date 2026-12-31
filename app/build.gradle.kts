@@ -32,7 +32,7 @@ val appVersionCode: Int = (
     providers.environmentVariable("VERSION_CODE").orNull
         ?: providers.gradleProperty("versionCode").orNull
         ?: localProperties.getProperty("versionCode")
-        ?: "4"
+        ?: "5"
     ).trim().toInt()
 
 android {

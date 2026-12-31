@@ -69,8 +69,15 @@ class SwiftBetterBlueGateway(
     )
     override val events: SharedFlow<BridgeEvent> = _events.asSharedFlow()
 
+    private companion object {
+        val initLock = Any()
+
+        @Volatile
+        var processInitializedStatus: RuntimeStatus? = null
+    }
+
     @Volatile
-    private var initializedStatus: RuntimeStatus? = null
+    private var callbackRegistered = false
 
     private val eventCallback = NativeEventCallback { eventType, jsonPayload ->
         when (eventType) {
@@ -92,19 +99,38 @@ class SwiftBetterBlueGateway(
         }
     }
 
-    @Synchronized
     override fun initialize(): RuntimeStatus {
-        initializedStatus?.let { return it }
-        val certExport = AndroidCertStore.exportTrustedRootsPem(appContext)
-        BetterBlueNative.nativeInit(certExport.path)
-        BetterBlueNative.nativeSetLogCallback(eventCallback)
-        val versionJson = BetterBlueNative.nativeVersion()
-        val info = BridgeJson.decodeFromString<PlatformInfoDto>(versionJson)
-        return RuntimeStatus(
-            platformInfo = info,
-            caCertificateCount = certExport.certificateCount,
-            nativeLoaded = true,
-        ).also { initializedStatus = it }
+        processInitializedStatus?.let { existing ->
+            if (!callbackRegistered) {
+                synchronized(initLock) {
+                    if (!callbackRegistered) {
+                        BetterBlueNative.nativeSetLogCallback(eventCallback)
+                        callbackRegistered = true
+                    }
+                }
+            }
+            return existing
+        }
+        synchronized(initLock) {
+            processInitializedStatus?.let { existing ->
+                if (!callbackRegistered) {
+                    BetterBlueNative.nativeSetLogCallback(eventCallback)
+                    callbackRegistered = true
+                }
+                return existing
+            }
+            val certExport = AndroidCertStore.exportTrustedRootsPem(appContext)
+            BetterBlueNative.nativeInit(certExport.path)
+            BetterBlueNative.nativeSetLogCallback(eventCallback)
+            callbackRegistered = true
+            val versionJson = BetterBlueNative.nativeVersion()
+            val info = BridgeJson.decodeFromString<PlatformInfoDto>(versionJson)
+            return RuntimeStatus(
+                platformInfo = info,
+                caCertificateCount = certExport.certificateCount,
+                nativeLoaded = true,
+            ).also { processInitializedStatus = it }
+        }
     }
 
     override fun troubleshootingMarkdown(): String {

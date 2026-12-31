@@ -25,11 +25,16 @@ import dev.payton.betterblue.bridge.VehicleDto
 import dev.payton.betterblue.bridge.VehicleStatusDto
 import dev.payton.betterblue.data.AccountCredentials
 import dev.payton.betterblue.data.AppPreferences
+import dev.payton.betterblue.data.CachedAccountSnapshot
+import dev.payton.betterblue.data.CachedAddress
+import dev.payton.betterblue.data.CarPhotoBitmapCache
 import dev.payton.betterblue.data.CarPhotoProcessor
 import dev.payton.betterblue.data.ClimatePreset
 import dev.payton.betterblue.data.CredentialVault
 import dev.payton.betterblue.data.CustomCarPhoto
 import dev.payton.betterblue.data.DistanceDisplayUnit
+import dev.payton.betterblue.data.LaunchCacheSnapshot
+import dev.payton.betterblue.data.LaunchCacheStore
 import dev.payton.betterblue.data.LocationAddressResolver
 import dev.payton.betterblue.data.MaskBrushStroke
 import dev.payton.betterblue.data.NetworkStatusMonitor
@@ -44,8 +49,12 @@ import dev.payton.betterblue.widget.WidgetRefresher
 import dev.payton.betterblue.widget.WidgetSnapshotStore
 import dev.payton.betterblue.widget.WidgetStateSnapshot
 import dev.payton.betterblue.widget.WidgetVehicleSnapshot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -136,6 +145,8 @@ data class BetterBlueUiState(
 
     // Auth & MFA
     val isAuthenticating: Boolean = false,
+    val hasCachedSession: Boolean = false,
+    val isRestoringSession: Boolean = false,
     val authToken: AuthTokenDto? = null,
     val activeClientHandle: Long = 0L,
     val optionalFeatures: Set<String> = emptySet(),
@@ -154,6 +165,7 @@ data class BetterBlueUiState(
     val surroundViewByVin: Map<String, List<SurroundViewCaptureDto>> = emptyMap(),
     val isLoadingVehicles: Boolean = false,
     val isRefreshingStatus: Boolean = false,
+    val isBackgroundSyncing: Boolean = false,
     val isLiveWaking: Boolean = false,
     val isLoadingTrips: Boolean = false,
     val isLoadingSurroundView: Boolean = false,
@@ -176,8 +188,9 @@ data class BetterBlueUiState(
         get() = accountsState.accounts.firstOrNull { it.accountKey == accountsState.activeAccountKey }
             ?: accountsState.accounts.firstOrNull()
 
-    val isSignedIn: Boolean get() = authToken != null && activeClientHandle != 0L
-    val showOnboarding: Boolean get() = (!isBootstrapping && !isSignedIn && !isAuthenticating) || isAddingAccount
+    val isLiveConnected: Boolean get() = authToken != null && activeClientHandle != 0L
+    val isSignedIn: Boolean get() = isLiveConnected || hasCachedSession
+    val showOnboarding: Boolean get() = (!isBootstrapping && !isSignedIn && !isRestoringSession) || isAddingAccount
 
     val selectedVehicle: VehicleDto?
         get() = vehicles.firstOrNull { it.vin == selectedVin } ?: vehicles.firstOrNull()
@@ -228,6 +241,8 @@ class BetterBlueViewModel(
     private val widgetSnapshotStore: WidgetSnapshotStore? = null,
     private val widgetRefresher: WidgetRefresher? = null,
     private val shortcutPublisher: AssistantShortcutPublisher? = null,
+    private val launchCacheStore: LaunchCacheStore? = null,
+    private val nowProvider: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
 
     private companion object {
@@ -235,7 +250,15 @@ class BetterBlueViewModel(
         val ExportJson = Json { prettyPrint = true; encodeDefaults = true }
     }
 
-    private val _uiState = MutableStateFlow(BetterBlueUiState(isOnline = networkMonitor.isOnline.value))
+    private val cachedAddressesByVin = mutableMapOf<String, CachedAddress>()
+    private var vehiclesUpdatedAtMs: Long = 0L
+    private val tripsRefreshedThisSession = mutableSetOf<String>()
+    private var sessionRestoreJob: Job? = null
+    private var sessionReadyDeferred: CompletableDeferred<Boolean>? = null
+    private var runtimeInitDeferred: Deferred<Result<RuntimeStatus>>? = null
+    private var lastReusedTokenFromCache: Boolean = false
+
+    private val _uiState = MutableStateFlow(buildInitialUiState())
     val uiState: StateFlow<BetterBlueUiState> = _uiState.asStateFlow()
 
     private val activeOptimisticPatches =
@@ -248,12 +271,137 @@ class BetterBlueViewModel(
         bootstrapAndAutoResume()
     }
 
-    private fun observeNetwork() {
-        viewModelScope.launch {
-            networkMonitor.isOnline.collect { online ->
-                _uiState.update { it.copy(isOnline = online) }
+    /**
+     * Synchronously hydrates Frame-0 UI state from [LaunchCacheStore] so
+     * returning users land directly on the populated Vehicle Page without
+     * flashing bootstrapping, sign-in, or vehicle loading screens.
+     */
+    private fun buildInitialUiState(): BetterBlueUiState {
+        val online = networkMonitor.isOnline.value
+        val cached = runCatching { launchCacheStore?.peekSync() }.getOrNull()
+            ?: return BetterBlueUiState(isOnline = online)
+
+        val active = cached.activeAccount
+        val nowMs = nowProvider()
+
+        if (active == null) {
+            return BetterBlueUiState(
+                isOnline = online,
+                isBootstrapping = !cached.knownEmptyAccounts,
+                preferences = cached.preferences,
+            )
+        }
+
+        if (!active.canAutoResume(nowMs)) {
+            return BetterBlueUiState(
+                isOnline = online,
+                isBootstrapping = false,
+                onboardingStep = OnboardingStep.ENTER_CREDENTIALS,
+                preferences = cached.preferences,
+                brand = active.brand,
+                region = active.region,
+                username = active.username,
+                staySignedIn = active.staySignedIn,
+            )
+        }
+
+        active.addressesByVin.forEach { (vin, addr) ->
+            cachedAddressesByVin[vin] = addr
+        }
+        vehiclesUpdatedAtMs = active.vehiclesUpdatedAtMs
+
+        val chosenVin = active.selectedVin?.takeIf { vin -> active.vehicles.any { it.vin == vin } }
+            ?: active.vehicles.firstOrNull()?.vin
+
+        return BetterBlueUiState(
+            isOnline = online,
+            isBootstrapping = false,
+            hasCachedSession = true,
+            isRestoringSession = true,
+            preferences = cached.preferences,
+            brand = active.brand,
+            region = active.region,
+            username = active.username,
+            staySignedIn = active.staySignedIn,
+            optionalFeatures = active.optionalFeatures,
+            vehicles = active.vehicles,
+            selectedVin = chosenVin,
+            statusesByVin = active.statusesByVin,
+            addressesByVin = active.addressesByVin.mapValues { it.value.address },
+            tripsByVin = active.tripsByVin,
+        )
+    }
+
+    private fun isAccountResumable(account: StoredAccount, nowMs: Long = nowProvider()): Boolean {
+        val hasValidToken = account.authToken?.isValid(nowMs) == true
+        val hasRefresh = !account.refreshToken.isNullOrBlank() || !account.authToken?.refreshToken.isNullOrBlank()
+        val hasEncrypted = !account.encryptedCredentials.isNullOrBlank()
+        return hasValidToken || hasRefresh || hasEncrypted
+    }
+
+    private fun completeSessionDeferred(ready: Boolean) {
+        sessionReadyDeferred?.let { deferred ->
+            if (!deferred.isCompleted) {
+                deferred.complete(ready)
             }
         }
+    }
+
+    private fun observeNetwork() {
+        viewModelScope.launch {
+            var previouslyOnline = networkMonitor.isOnline.value
+            networkMonitor.isOnline.collect { online ->
+                _uiState.update { it.copy(isOnline = online) }
+                if (online && !previouslyOnline) {
+                    val state = _uiState.value
+                    val active = state.activeAccount
+                    if (
+                        active != null &&
+                        state.hasCachedSession &&
+                        !state.isLiveConnected &&
+                        !state.isRestoringSession &&
+                        !state.isAuthenticating &&
+                        state.mfaChallenge == null &&
+                        isAccountResumable(active, nowProvider())
+                    ) {
+                        triggerBackgroundReconnect(active)
+                    }
+                }
+                previouslyOnline = online
+            }
+        }
+    }
+
+    private fun triggerBackgroundReconnect(account: StoredAccount) {
+        sessionRestoreJob?.cancel()
+        sessionReadyDeferred = CompletableDeferred()
+        _uiState.update { it.copy(isRestoringSession = true, errorCard = null) }
+        sessionRestoreJob = viewModelScope.launch {
+            val initResult = ensureRuntimeInitialized()
+            if (initResult.isFailure) {
+                _uiState.update { it.copy(isRestoringSession = false) }
+                completeSessionDeferred(false)
+                return@launch
+            }
+            attemptAutoResume(account = account, preDecrypted = null, silent = true)
+        }
+    }
+
+    private suspend fun ensureRuntimeInitialized(): Result<RuntimeStatus> {
+        val existing = runtimeInitDeferred
+        val deferred = if (existing != null && !existing.isCancelled) {
+            existing
+        } else {
+            viewModelScope.async(ioDispatcher) { runCatching { gateway.initialize() } }
+                .also { runtimeInitDeferred = it }
+        }
+        val result = deferred.await()
+        result.onSuccess { status ->
+            if (_uiState.value.runtimeStatus == null) {
+                _uiState.update { it.copy(runtimeStatus = status, runtimeError = null) }
+            }
+        }
+        return result
     }
 
     private fun observeBridgeEvents() {
@@ -285,89 +433,299 @@ class BetterBlueViewModel(
     }
 
     private fun bootstrapAndAutoResume() {
-        viewModelScope.launch {
-            val runtimeResult = withContext(ioDispatcher) { runCatching { gateway.initialize() } }
-            val prefs = withContext(ioDispatcher) {
+        if (_uiState.value.isRestoringSession) {
+            sessionReadyDeferred = CompletableDeferred()
+        }
+
+        // Launch native Swift initialization in parallel — never blocks local auth or Frame-0 UI!
+        val initDeferred = viewModelScope.async(ioDispatcher) {
+            runCatching { gateway.initialize() }
+        }
+        runtimeInitDeferred = initDeferred
+
+        sessionRestoreJob = viewModelScope.launch {
+            val prefsDeferred = async(ioDispatcher) {
                 runCatching { sessionRepository.loadPreferences() }.getOrDefault(AppPreferences())
             }
-            val accountsState = withContext(ioDispatcher) {
+            val accountsDeferred = async(ioDispatcher) {
                 runCatching { sessionRepository.loadAccountsState() }.getOrDefault(StoredAccountsState())
             }
-            val troubleshooting = withContext(ioDispatcher) {
-                runCatching { gateway.troubleshootingMarkdown() }.getOrDefault("")
+            val widgetDeferred = async(ioDispatcher) {
+                widgetSnapshotStore?.let { runCatching { it.load() }.getOrNull() }
             }
+
+            val prefs = prefsDeferred.await()
+            val accountsState = accountsDeferred.await()
+            val widgetSnap = widgetDeferred.await()
 
             val active = accountsState.accounts.firstOrNull { it.accountKey == accountsState.activeAccountKey }
                 ?: accountsState.accounts.firstOrNull()
-            val initialBrand = active?.brand ?: Brand.HYUNDAI
+            val nowMs = nowProvider()
+            val canAutoResume = active != null && isAccountResumable(active, nowMs)
 
+            val existingCache = runCatching { launchCacheStore?.peekSync() }.getOrNull()
+            val acctCache = active?.let { existingCache?.accounts?.get(it.accountKey) }
+            val widgetMatchesActive = widgetSnap != null &&
+                widgetSnap.vehicles.isNotEmpty() &&
+                (active == null || widgetSnap.activeAccountKey == null || widgetSnap.activeAccountKey == active.accountKey)
+
+            // Absorb any active optimistic patches written by widgets/Assistant while closed
+            if (canAutoResume && widgetMatchesActive) {
+                for ((vin, patches) in widgetSnap.activePatchesByVin) {
+                    if (patches.isNotEmpty()) {
+                        val dest = activeOptimisticPatches.getOrPut(vin) { mutableMapOf() }
+                        patches.forEach { (domain, patch) ->
+                            val existing = dest[domain]
+                            if (existing == null || patch.sentAtMs > existing.sentAtMs) {
+                                dest[domain] = patch
+                            }
+                        }
+                    }
+                }
+            }
+
+            val currentBeforeReconcile = _uiState.value
+            val mergedVehicles: List<VehicleDto> = when {
+                !canAutoResume -> emptyList()
+                currentBeforeReconcile.vehicles.isNotEmpty() &&
+                    existingCache?.activeAccountKey == active.accountKey -> currentBeforeReconcile.vehicles
+                acctCache != null && acctCache.vehicles.isNotEmpty() -> acctCache.vehicles
+                widgetMatchesActive -> widgetSnap.vehicles.map { it.toVehicleDto() }
+                else -> emptyList()
+            }
+
+            val mergedStatuses = mutableMapOf<String, VehicleStatusDto>()
+            if (canAutoResume) {
+                acctCache?.statusesByVin?.let { mergedStatuses.putAll(it) }
+                currentBeforeReconcile.statusesByVin.forEach { (vin, st) ->
+                    val prev = mergedStatuses[vin]
+                    if (prev == null || st.lastUpdatedMs >= prev.lastUpdatedMs) {
+                        mergedStatuses[vin] = st
+                    }
+                }
+                if (widgetMatchesActive) {
+                    for (wv in widgetSnap.vehicles) {
+                        val incoming = wv.status ?: continue
+                        val prev = mergedStatuses[wv.vin]
+                        if (prev == null || incoming.lastUpdatedMs >= prev.lastUpdatedMs) {
+                            mergedStatuses[wv.vin] = incoming
+                        }
+                    }
+                }
+            }
+
+            val mergedAddresses = if (canAutoResume) {
+                acctCache?.addressesByVin?.forEach { (vin, addr) ->
+                    cachedAddressesByVin.putIfAbsent(vin, addr)
+                }
+                cachedAddressesByVin.mapValues { it.value.address }
+            } else {
+                cachedAddressesByVin.clear()
+                emptyMap()
+            }
+
+            val mergedTrips = if (canAutoResume) {
+                acctCache?.tripsByVin?.ifEmpty { currentBeforeReconcile.tripsByVin }
+                    ?: currentBeforeReconcile.tripsByVin
+            } else {
+                emptyMap()
+            }
+
+            val mergedFeatures = if (canAutoResume) {
+                acctCache?.optionalFeatures?.ifEmpty { currentBeforeReconcile.optionalFeatures }
+                    ?: currentBeforeReconcile.optionalFeatures
+            } else {
+                emptySet()
+            }
+
+            val chosenVin = if (canAutoResume) {
+                currentBeforeReconcile.selectedVin?.takeIf { vin -> mergedVehicles.any { it.vin == vin } }
+                    ?: acctCache?.selectedVin?.takeIf { vin -> mergedVehicles.any { it.vin == vin } }
+                    ?: widgetSnap?.takeIf { widgetMatchesActive }?.activeVin?.takeIf { vin ->
+                        mergedVehicles.any { it.vin == vin }
+                    }
+                    ?: mergedVehicles.firstOrNull()?.vin
+            } else {
+                null
+            }
+
+            if (acctCache != null && acctCache.vehiclesUpdatedAtMs > vehiclesUpdatedAtMs) {
+                vehiclesUpdatedAtMs = acctCache.vehiclesUpdatedAtMs
+            }
+
+            val initialBrand = active?.brand ?: Brand.HYUNDAI
+            val initialRegion = active?.region ?: Region.USA
+            if (canAutoResume && (sessionReadyDeferred == null || sessionReadyDeferred?.isCompleted == true)) {
+                sessionReadyDeferred = CompletableDeferred()
+            }
+
+            // Single atomic update: isBootstrapping=false and hasCachedSession/isRestoringSession
+            // flip together so showOnboarding NEVER flashes true for returning users.
+            _uiState.update { current ->
+                current.copy(
+                    isBootstrapping = false,
+                    hasCachedSession = canAutoResume,
+                    isRestoringSession = canAutoResume,
+                    onboardingStep = if (!canAutoResume && active != null) {
+                        OnboardingStep.ENTER_CREDENTIALS
+                    } else {
+                        current.onboardingStep
+                    },
+                    preferences = prefs,
+                    accountsState = accountsState,
+                    brand = initialBrand,
+                    region = initialRegion,
+                    username = active?.username.orEmpty(),
+                    staySignedIn = active?.staySignedIn ?: true,
+                    optionalFeatures = mergedFeatures,
+                    vehicles = mergedVehicles,
+                    selectedVin = chosenVin,
+                    statusesByVin = mergedStatuses,
+                    addressesByVin = mergedAddresses,
+                    tripsByVin = mergedTrips,
+                )
+            }
+
+            persistLaunchCacheAsync()
+
+            // Decrypt Keystore credentials concurrently while Swift runtime initializes
+            val decryptedDeferred = if (canAutoResume && !active.encryptedCredentials.isNullOrBlank()) {
+                async(ioDispatcher) {
+                    runCatching { credentialVault.decrypt(active.encryptedCredentials) }.getOrNull()
+                }
+            } else {
+                null
+            }
+
+            val runtimeResult = initDeferred.await()
             runtimeResult.fold(
                 onSuccess = { status ->
-                    val supported = withContext(ioDispatcher) {
-                        runCatching { gateway.supportedRegions(initialBrand) }.getOrDefault(listOf(Region.USA))
-                    }
-                    val beta = withContext(ioDispatcher) {
-                        runCatching { gateway.betaRegions(initialBrand) }.getOrDefault(emptySet())
-                    }
-                    val initialRegion = active?.region?.takeIf { it in supported }
-                        ?: supported.firstOrNull()
-                        ?: Region.USA
-                    val pinReq = withContext(ioDispatcher) {
-                        runCatching { gateway.requiresPin(initialBrand, initialRegion) }.getOrDefault(true)
-                    }
-
                     _uiState.update {
                         it.copy(
-                            isBootstrapping = false,
                             runtimeStatus = status,
                             runtimeError = null,
-                            troubleshootingMarkdown = troubleshooting,
-                            preferences = prefs,
-                            accountsState = accountsState,
-                            brand = initialBrand,
-                            supportedRegions = supported,
-                            betaRegions = beta,
-                            region = initialRegion,
-                            requiresPin = pinReq,
-                            username = active?.username.orEmpty(),
-                            staySignedIn = active?.staySignedIn ?: true,
                         )
                     }
 
-                    if (active != null) {
-                        attemptAutoResume(active)
+                    // Populate troubleshooting guide & onboarding region metadata without blocking auth
+                    viewModelScope.launch {
+                        loadRuntimeMetadataAsync(initialBrand, active?.region)
+                    }
+
+                    if (canAutoResume) {
+                        val preDecrypted = decryptedDeferred?.await()
+                        attemptAutoResume(
+                            account = active,
+                            preDecrypted = preDecrypted,
+                            silent = true,
+                        )
+                    } else {
+                        completeSessionDeferred(false)
                     }
                 },
                 onFailure = { err ->
                     _uiState.update {
                         it.copy(
                             isBootstrapping = false,
+                            isRestoringSession = false,
                             runtimeError = err.message ?: "Unable to start BetterBlueKit engine",
-                            preferences = prefs,
-                            accountsState = accountsState,
                         )
                     }
+                    completeSessionDeferred(false)
                 },
             )
         }
     }
 
-    private suspend fun attemptAutoResume(account: StoredAccount) {
-        val decrypted = account.encryptedCredentials?.let { ciphertext ->
-            withContext(ioDispatcher) { credentialVault.decrypt(ciphertext) }
+    private suspend fun loadRuntimeMetadataAsync(targetBrand: Brand, preferredRegion: Region?) {
+        val troubleshootingDeferred = viewModelScope.async(ioDispatcher) {
+            runCatching { gateway.troubleshootingMarkdown() }.getOrDefault("")
         }
-        val hasReusableToken = account.authToken?.isValid() == true
+        val supportedDeferred = viewModelScope.async(ioDispatcher) {
+            runCatching { gateway.supportedRegions(targetBrand) }.getOrDefault(listOf(Region.USA))
+        }
+        val betaDeferred = viewModelScope.async(ioDispatcher) {
+            runCatching { gateway.betaRegions(targetBrand) }.getOrDefault(emptySet())
+        }
+
+        val troubleshooting = troubleshootingDeferred.await()
+        val supported = supportedDeferred.await()
+        val beta = betaDeferred.await()
+        val resolvedRegion = preferredRegion?.takeIf { it in supported }
+            ?: supported.firstOrNull()
+            ?: Region.USA
+        val pinReq = withContext(ioDispatcher) {
+            runCatching { gateway.requiresPin(targetBrand, resolvedRegion) }.getOrDefault(true)
+        }
+
+        _uiState.update { current ->
+            if (current.brand != targetBrand) {
+                current.copy(troubleshootingMarkdown = troubleshooting)
+            } else {
+                current.copy(
+                    troubleshootingMarkdown = troubleshooting,
+                    supportedRegions = supported,
+                    betaRegions = beta,
+                    region = current.region.takeIf { it in supported } ?: resolvedRegion,
+                    requiresPin = pinReq,
+                )
+            }
+        }
+    }
+
+    private suspend fun attemptAutoResume(
+        account: StoredAccount,
+        preDecrypted: AccountCredentials? = null,
+        silent: Boolean = true,
+    ) {
+        val decrypted = preDecrypted ?: account.encryptedCredentials?.let { ciphertext ->
+            withContext(ioDispatcher) { runCatching { credentialVault.decrypt(ciphertext) }.getOrNull() }
+        }
+        val nowMs = nowProvider()
+        val hasReusableToken = account.authToken?.isValid(nowMs) == true
         val hasRefreshToken = !account.refreshToken.isNullOrBlank() || !account.authToken?.refreshToken.isNullOrBlank()
         if (!hasReusableToken && !hasRefreshToken && decrypted == null) {
-            // Needs user password; pre-fill Step 2 directly so sign-in takes 1 tap.
+            // Needs user password; keep cached dashboard with re-auth prompt if populated, else Step 2.
+            val hasCachedVehicles = _uiState.value.vehicles.isNotEmpty()
             _uiState.update {
                 it.copy(
+                    isRestoringSession = false,
+                    hasCachedSession = hasCachedVehicles,
                     onboardingStep = OnboardingStep.ENTER_CREDENTIALS,
                     username = account.username,
                     brand = account.brand,
                     region = account.region,
+                    errorCard = if (hasCachedVehicles) {
+                        UserFeedbackError(
+                            title = "Session expired",
+                            message = "Sign in again to refresh live vehicle data and send commands.",
+                            action = RecoveryAction.REAUTHENTICATE,
+                        )
+                    } else {
+                        null
+                    },
                 )
             }
+            completeSessionDeferred(false)
+            return
+        }
+
+        // If offline on launch and we already have a cached vehicle dashboard, stay calmly offline
+        // and auto-reconnect as soon as connectivity returns.
+        if (silent && !_uiState.value.isOnline && _uiState.value.vehicles.isNotEmpty()) {
+            _uiState.update {
+                it.copy(
+                    isRestoringSession = false,
+                    isBackgroundSyncing = false,
+                    brand = account.brand,
+                    region = account.region,
+                    username = account.username,
+                    password = decrypted?.password.orEmpty(),
+                    pin = decrypted?.pin.orEmpty(),
+                    staySignedIn = account.staySignedIn,
+                )
+            }
+            completeSessionDeferred(false)
             return
         }
 
@@ -390,6 +748,8 @@ class BetterBlueViewModel(
             manualRefresh = "",
             staySignedIn = account.staySignedIn,
             forceFreshLogin = false,
+            isSilentResume = silent,
+            reuseExistingEncryptedCreds = true,
         )
     }
 
@@ -397,6 +757,20 @@ class BetterBlueViewModel(
 
     fun selectSection(section: AppSection) {
         _uiState.update { it.copy(selectedSection = section, isAddingAccount = false) }
+        if (section == AppSection.TRIPS) {
+            val state = _uiState.value
+            val vehicle = state.selectedVehicle
+            if (
+                vehicle != null &&
+                vehicle.hasElectricCapability &&
+                state.supportsEvTrips &&
+                state.selectedTrips.isNotEmpty() &&
+                vehicle.vin !in tripsRefreshedThisSession &&
+                !state.isLoadingTrips
+            ) {
+                fetchEvTrips(silent = true)
+            }
+        }
     }
 
     fun setOnboardingStep(step: OnboardingStep) {
@@ -518,54 +892,115 @@ class BetterBlueViewModel(
 
     fun switchAccount(accountKey: String) {
         val target = _uiState.value.accountsState.accounts.firstOrNull { it.accountKey == accountKey } ?: return
-        viewModelScope.launch {
+        sessionRestoreJob?.cancel()
+        sessionReadyDeferred = CompletableDeferred()
+        sessionRestoreJob = viewModelScope.launch {
             val updatedAccounts = withContext(ioDispatcher) {
                 sessionRepository.setActiveAccount(accountKey)
             }
             releaseActiveClient()
+
+            val targetCache = runCatching { launchCacheStore?.peekSync()?.accounts?.get(accountKey) }.getOrNull()
+            val canResume = isAccountResumable(target, nowProvider())
+            cachedAddressesByVin.clear()
+            targetCache?.addressesByVin?.forEach { (vin, addr) -> cachedAddressesByVin[vin] = addr }
+            vehiclesUpdatedAtMs = targetCache?.vehiclesUpdatedAtMs ?: 0L
+            tripsRefreshedThisSession.clear()
+
+            val cachedVehicles = if (canResume) targetCache?.vehicles.orEmpty() else emptyList()
+            val chosenVin = targetCache?.selectedVin?.takeIf { vin -> cachedVehicles.any { it.vin == vin } }
+                ?: cachedVehicles.firstOrNull()?.vin
+
             _uiState.update {
                 it.copy(
                     accountsState = updatedAccounts,
                     authToken = null,
-                    vehicles = emptyList(),
-                    selectedVin = null,
-                    statusesByVin = emptyMap(),
-                    addressesByVin = emptyMap(),
-                    tripsByVin = emptyMap(),
+                    hasCachedSession = canResume,
+                    isRestoringSession = canResume,
+                    optionalFeatures = if (canResume) targetCache?.optionalFeatures.orEmpty() else emptySet(),
+                    vehicles = cachedVehicles,
+                    selectedVin = chosenVin,
+                    statusesByVin = if (canResume) targetCache?.statusesByVin.orEmpty() else emptyMap(),
+                    addressesByVin = if (canResume) cachedAddressesByVin.mapValues { e -> e.value.address } else emptyMap(),
+                    tripsByVin = if (canResume) targetCache?.tripsByVin.orEmpty() else emptyMap(),
                     surroundViewByVin = emptyMap(),
                     selectedSection = AppSection.VEHICLE,
                     isAddingAccount = false,
+                    errorCard = null,
                 )
             }
-            attemptAutoResume(target)
+            persistLaunchCacheAsync()
+            if (ensureRuntimeInitialized().isSuccess) {
+                attemptAutoResume(account = target, preDecrypted = null, silent = true)
+            } else {
+                _uiState.update { it.copy(isRestoringSession = false) }
+                completeSessionDeferred(false)
+            }
         }
     }
 
     fun removeAccount(accountKey: String) {
         viewModelScope.launch {
             val wasActive = _uiState.value.accountsState.activeAccountKey == accountKey
+            if (wasActive) {
+                sessionRestoreJob?.cancel()
+            }
             val updated = withContext(ioDispatcher) { sessionRepository.removeAccount(accountKey) }
             if (wasActive) {
                 releaseActiveClient()
+                cachedAddressesByVin.clear()
+                vehiclesUpdatedAtMs = 0L
+                tripsRefreshedThisSession.clear()
             }
+            val next = if (wasActive) updated.accounts.firstOrNull() else null
+            val nextResumable = next != null && isAccountResumable(next, nowProvider())
+            val nextCache = next?.let {
+                runCatching { launchCacheStore?.peekSync()?.accounts?.get(it.accountKey) }.getOrNull()
+            }
+            if (wasActive && nextResumable && nextCache != null) {
+                nextCache.addressesByVin.forEach { (vin, addr) -> cachedAddressesByVin[vin] = addr }
+                vehiclesUpdatedAtMs = nextCache.vehiclesUpdatedAtMs
+            }
+
             _uiState.update { state ->
-                state.copy(
-                    accountsState = updated,
-                    authToken = if (wasActive) null else state.authToken,
-                    vehicles = if (wasActive) emptyList() else state.vehicles,
-                    selectedVin = if (wasActive) null else state.selectedVin,
-                    statusesByVin = if (wasActive) emptyMap() else state.statusesByVin,
-                    addressesByVin = if (wasActive) emptyMap() else state.addressesByVin,
-                    tripsByVin = if (wasActive) emptyMap() else state.tripsByVin,
-                    surroundViewByVin = if (wasActive) emptyMap() else state.surroundViewByVin,
-                    statusBanner = "Removed saved account.",
-                )
+                if (!wasActive) {
+                    state.copy(
+                        accountsState = updated,
+                        statusBanner = "Removed saved account.",
+                    )
+                } else {
+                    val nextVehicles = if (nextResumable) nextCache?.vehicles.orEmpty() else emptyList()
+                    val nextVin = nextCache?.selectedVin?.takeIf { vin -> nextVehicles.any { it.vin == vin } }
+                        ?: nextVehicles.firstOrNull()?.vin
+                    state.copy(
+                        accountsState = updated,
+                        authToken = null,
+                        hasCachedSession = nextResumable,
+                        isRestoringSession = nextResumable,
+                        optionalFeatures = if (nextResumable) nextCache?.optionalFeatures.orEmpty() else emptySet(),
+                        vehicles = nextVehicles,
+                        selectedVin = nextVin,
+                        statusesByVin = if (nextResumable) nextCache?.statusesByVin.orEmpty() else emptyMap(),
+                        addressesByVin = if (nextResumable) cachedAddressesByVin.mapValues { e -> e.value.address } else emptyMap(),
+                        tripsByVin = if (nextResumable) nextCache?.tripsByVin.orEmpty() else emptyMap(),
+                        surroundViewByVin = emptyMap(),
+                        statusBanner = "Removed saved account.",
+                    )
+                }
             }
+            persistLaunchCacheNow(removedAccountKeys = setOf(accountKey))
             if (wasActive) {
-                pushWidgetSnapshot()
-                val next = updated.accounts.firstOrNull()
+                pushWidgetSnapshotAsync()
                 if (next != null) {
-                    attemptAutoResume(next)
+                    sessionReadyDeferred = CompletableDeferred()
+                    if (ensureRuntimeInitialized().isSuccess) {
+                        attemptAutoResume(account = next, preDecrypted = null, silent = true)
+                    } else {
+                        _uiState.update { it.copy(isRestoringSession = false) }
+                        completeSessionDeferred(false)
+                    }
+                } else {
+                    completeSessionDeferred(false)
                 }
             }
         }
@@ -573,22 +1008,37 @@ class BetterBlueViewModel(
 
     fun signOut() {
         val activeKey = _uiState.value.activeAccount?.accountKey
+        sessionRestoreJob?.cancel()
+        completeSessionDeferred(false)
+        sessionReadyDeferred = null
         viewModelScope.launch {
             releaseActiveClient()
             if (activeKey != null) {
                 val current = _uiState.value.activeAccount
                 if (current != null) {
-                    val cleared = current.copy(authToken = null, encryptedCredentials = null, staySignedIn = false)
+                    val cleared = current.copy(
+                        authToken = null,
+                        refreshToken = null,
+                        encryptedCredentials = null,
+                        staySignedIn = false,
+                    )
                     val updated = withContext(ioDispatcher) {
                         sessionRepository.upsertAccount(cleared, makeActive = true)
                     }
                     _uiState.update { it.copy(accountsState = updated) }
                 }
             }
+            cachedAddressesByVin.clear()
+            vehiclesUpdatedAtMs = 0L
+            tripsRefreshedThisSession.clear()
+            activeOptimisticPatches.clear()
             _uiState.update {
                 it.copy(
                     authToken = null,
                     activeClientHandle = 0L,
+                    hasCachedSession = false,
+                    isRestoringSession = false,
+                    isBackgroundSyncing = false,
                     optionalFeatures = emptySet(),
                     vehicles = emptyList(),
                     selectedVin = null,
@@ -603,6 +1053,9 @@ class BetterBlueViewModel(
                     errorCard = null,
                 )
             }
+            persistLaunchCacheNow(
+                clearedAccountKeys = setOfNotNull(activeKey),
+            )
             pushWidgetSnapshot()
         }
     }
@@ -616,19 +1069,20 @@ class BetterBlueViewModel(
         manualRefresh: String,
         staySignedIn: Boolean,
         forceFreshLogin: Boolean,
+        isSilentResume: Boolean = false,
+        reuseExistingEncryptedCreds: Boolean = false,
     ) {
         lastRetryAction = { signIn(forceFreshLogin) }
         val key = StoredAccount.keyFor(brand, region, username)
         val existing = _uiState.value.accountsState.accounts.firstOrNull { it.accountKey == key }
 
-        val encryptedCreds = if (staySignedIn && (password.isNotBlank() || pin.isNotBlank())) {
-            withContext(ioDispatcher) {
+        val encryptedCreds = when {
+            !staySignedIn -> null
+            reuseExistingEncryptedCreds && !existing?.encryptedCredentials.isNullOrBlank() -> existing.encryptedCredentials
+            password.isNotBlank() || pin.isNotBlank() -> withContext(ioDispatcher) {
                 credentialVault.encrypt(AccountCredentials(password = password, pin = pin))
             }
-        } else if (staySignedIn) {
-            existing?.encryptedCredentials
-        } else {
-            null
+            else -> existing?.encryptedCredentials
         }
 
         var account = (existing ?: StoredAccount(
@@ -644,24 +1098,32 @@ class BetterBlueViewModel(
         val effectiveRefresh = manualRefresh.ifBlank {
             account.refreshToken ?: account.authToken?.refreshToken
         }
-        if (password.isBlank() && effectiveRefresh.isNullOrBlank() && account.authToken?.isValid() != true) {
+        val nowMs = nowProvider()
+        if (password.isBlank() && effectiveRefresh.isNullOrBlank() && account.authToken?.isValid(nowMs) != true) {
             _uiState.update {
                 it.copy(
                     isAuthenticating = false,
+                    isRestoringSession = false,
                     errorCard = UserFeedbackError(
                         title = "Password required",
                         message = "Enter your password or a refresh token to sign in.",
                     ),
                 )
             }
+            completeSessionDeferred(false)
             return
         }
 
         _uiState.update {
             it.copy(
-                isAuthenticating = true,
-                errorCard = null,
-                statusBanner = "Connecting to ${brand.displayName} ${region.displayName}...",
+                isAuthenticating = !isSilentResume,
+                isRestoringSession = isSilentResume,
+                errorCard = if (isSilentResume) it.errorCard else null,
+                statusBanner = if (isSilentResume) {
+                    it.statusBanner
+                } else {
+                    "Connecting to ${brand.displayName} ${region.displayName}..."
+                },
                 mfaChallenge = null,
                 mfaCodeSent = false,
                 mfaCode = "",
@@ -669,6 +1131,9 @@ class BetterBlueViewModel(
         }
 
         try {
+            if (ensureRuntimeInitialized().isFailure) {
+                throw IllegalStateException("Unable to initialize BetterBlueKit runtime")
+            }
             releaseActiveClient()
 
             val redact = _uiState.value.preferences.redactPII
@@ -687,7 +1152,9 @@ class BetterBlueViewModel(
 
             var handle = withContext(ioDispatcher) { gateway.createClient(buildConfig(account)) }
             if (account.deviceId.isNullOrBlank()) {
-                _uiState.update { it.copy(statusBanner = "Registering this device...") }
+                if (!isSilentResume) {
+                    _uiState.update { it.copy(statusBanner = "Registering this device...") }
+                }
                 val registeredId = withContext(ioDispatcher) {
                     gateway.registerDevice(handle)
                 } ?: UUID.randomUUID().toString().uppercase()
@@ -699,7 +1166,14 @@ class BetterBlueViewModel(
             }
 
             val features = withContext(ioDispatcher) { gateway.optionalFeatures(handle) }
-            val updatedAccounts = withContext(ioDispatcher) { sessionRepository.upsertAccount(account, makeActive = true) }
+            val needsAccountWrite = existing == null ||
+                account != existing ||
+                _uiState.value.accountsState.activeAccountKey != account.accountKey
+            val updatedAccounts = if (needsAccountWrite) {
+                withContext(ioDispatcher) { sessionRepository.upsertAccount(account, makeActive = true) }
+            } else {
+                _uiState.value.accountsState
+            }
             _uiState.update {
                 it.copy(
                     activeClientHandle = handle,
@@ -708,13 +1182,16 @@ class BetterBlueViewModel(
                 )
             }
 
-            val reusable = account.authToken?.takeIf { !forceFreshLogin && it.isValid() }
+            val reusable = account.authToken?.takeIf { !forceFreshLogin && it.isValid(nowProvider()) }
+            lastReusedTokenFromCache = reusable != null
             val token = reusable ?: run {
-                _uiState.update { it.copy(statusBanner = "Signing in...") }
+                if (!isSilentResume) {
+                    _uiState.update { it.copy(statusBanner = "Signing in...") }
+                }
                 withContext(ioDispatcher) { gateway.login(handle) }
             }
 
-            completeAuthenticatedSession(account, token)
+            completeAuthenticatedSession(account, token, isSilentResume = isSilentResume)
         } catch (e: BetterBlueApiException) {
             val challenge = e.error.toMfaChallenge()
             if (challenge != null) {
@@ -722,6 +1199,7 @@ class BetterBlueViewModel(
                 _uiState.update {
                     it.copy(
                         isAuthenticating = false,
+                        isRestoringSession = false,
                         mfaChallenge = challenge,
                         selectedMfaMethod = defaultMethod,
                         mfaCodeSent = false,
@@ -730,27 +1208,54 @@ class BetterBlueViewModel(
                         errorCard = null,
                     )
                 }
+                completeSessionDeferred(false)
             } else {
-                _uiState.update {
-                    it.copy(
+                val isHardAuthError = e.error.errorType in setOf("invalidCredentials", "invalidPin")
+                val hasCachedVehicles = _uiState.value.vehicles.isNotEmpty()
+                _uiState.update { current ->
+                    current.copy(
                         isAuthenticating = false,
+                        isRestoringSession = false,
+                        hasCachedSession = when {
+                            !isSilentResume -> current.hasCachedSession
+                            isHardAuthError && !hasCachedVehicles -> false
+                            else -> current.hasCachedSession
+                        },
+                        onboardingStep = if (isSilentResume && isHardAuthError && !hasCachedVehicles) {
+                            OnboardingStep.ENTER_CREDENTIALS
+                        } else {
+                            current.onboardingStep
+                        },
                         statusBanner = null,
-                        errorCard = mapFriendlyError(e.error),
+                        errorCard = if (isSilentResume && hasCachedVehicles && !isHardAuthError) {
+                            null
+                        } else {
+                            mapFriendlyError(e.error)
+                        },
                     )
                 }
+                completeSessionDeferred(false)
             }
         } catch (t: Throwable) {
-            _uiState.update {
-                it.copy(
+            val hasCachedVehicles = _uiState.value.vehicles.isNotEmpty()
+            _uiState.update { current ->
+                current.copy(
                     isAuthenticating = false,
+                    isRestoringSession = false,
                     statusBanner = null,
-                    errorCard = UserFeedbackError(
-                        title = "Connection failed",
-                        message = t.message ?: "Check your internet connection and try again.",
-                        action = RecoveryAction.RETRY,
-                    ),
+                    // Stay calmly on the cached Vehicle Page on transient network errors during silent launch
+                    errorCard = if (isSilentResume && hasCachedVehicles) {
+                        null
+                    } else {
+                        UserFeedbackError(
+                            title = "Connection failed",
+                            message = t.message ?: "Check your internet connection and try again.",
+                            action = RecoveryAction.RETRY,
+                        )
+                    },
                 )
             }
+            completeSessionDeferred(false)
         }
     }
 
@@ -824,46 +1329,170 @@ class BetterBlueViewModel(
         }
     }
 
-    private suspend fun completeAuthenticatedSession(account: StoredAccount, token: AuthTokenDto) {
+    private suspend fun completeAuthenticatedSession(
+        account: StoredAccount,
+        token: AuthTokenDto,
+        isSilentResume: Boolean = false,
+    ) {
         val persisted = account.copy(
             authToken = token,
             refreshToken = token.refreshToken.ifBlank { account.refreshToken },
         )
-        val updatedAccounts = withContext(ioDispatcher) {
-            sessionRepository.upsertAccount(persisted, makeActive = true)
+        val existingInState = _uiState.value.accountsState.accounts.firstOrNull { it.accountKey == account.accountKey }
+        val updatedAccounts = if (
+            existingInState != persisted ||
+            _uiState.value.accountsState.activeAccountKey != account.accountKey
+        ) {
+            withContext(ioDispatcher) {
+                sessionRepository.upsertAccount(persisted, makeActive = true)
+            }
+        } else {
+            _uiState.value.accountsState
         }
         _uiState.update {
             it.copy(
                 isAuthenticating = false,
+                isRestoringSession = false,
+                hasCachedSession = true,
                 isAddingAccount = false,
                 authToken = token,
                 accountsState = updatedAccounts,
-                selectedSection = AppSection.VEHICLE,
+                selectedSection = if (isSilentResume) it.selectedSection else AppSection.VEHICLE,
                 statusBanner = null,
                 errorCard = null,
             )
         }
-        loadVehiclesInternal(autoFetchStatus = true)
+        // Unblock any queued user commands immediately as soon as client + token are live
+        completeSessionDeferred(true)
+        persistLaunchCacheAsync()
+
+        val currentVehicles = _uiState.value.vehicles
+        val nowMs = nowProvider()
+        val vehiclesFresh = currentVehicles.isNotEmpty() &&
+            vehiclesUpdatedAtMs > 0L &&
+            (nowMs - vehiclesUpdatedAtMs) < CachedAccountSnapshot.VEHICLES_REFRESH_TTL_MS
+
+        when {
+            isSilentResume && currentVehicles.isNotEmpty() && vehiclesFresh -> {
+                // Skip fetchVehicles within TTL and go straight to fresh status in 1 RTT!
+                refreshSelectedVehicleStatusInternal(
+                    cached = true,
+                    silent = true,
+                    allowFallbackVehicleRefresh = true,
+                )
+            }
+
+            isSilentResume && currentVehicles.isNotEmpty() -> {
+                // Cached vehicles exist but TTL elapsed: fetch status & garage list concurrently!
+                val statusJob = viewModelScope.launch {
+                    refreshSelectedVehicleStatusInternal(
+                        cached = true,
+                        silent = true,
+                        allowFallbackVehicleRefresh = true,
+                    )
+                }
+                loadVehiclesInternal(autoFetchStatus = false, silent = true)
+                statusJob.join()
+            }
+
+            else -> {
+                loadVehiclesInternal(autoFetchStatus = true, silent = false)
+            }
+        }
     }
 
     // MARK: - Vehicles, Status, Geocoding, Trips & Surround View
 
     fun refreshVehicles() {
-        viewModelScope.launch { loadVehiclesInternal(autoFetchStatus = true) }
+        viewModelScope.launch {
+            if (!ensureSessionReady()) return@launch
+            loadVehiclesInternal(autoFetchStatus = true, silent = false)
+        }
     }
 
-    private suspend fun loadVehiclesInternal(autoFetchStatus: Boolean) {
+    private suspend fun ensureSessionReady(): Boolean {
+        val current = _uiState.value
+        if (current.activeClientHandle != 0L && current.authToken != null) return true
+
+        val inFlight = sessionReadyDeferred
+        if (inFlight != null && !inFlight.isCompleted) {
+            val ok = inFlight.await()
+            if (ok && _uiState.value.activeClientHandle != 0L && _uiState.value.authToken != null) {
+                return true
+            }
+        }
+
+        val active = _uiState.value.activeAccount ?: return false
+        if (!isAccountResumable(active, nowProvider())) return false
+
+        sessionReadyDeferred = CompletableDeferred()
+        val initResult = ensureRuntimeInitialized()
+        if (initResult.isFailure) {
+            completeSessionDeferred(false)
+            return false
+        }
+        attemptAutoResume(account = active, preDecrypted = null, silent = true)
+        return _uiState.value.activeClientHandle != 0L && _uiState.value.authToken != null
+    }
+
+    private suspend fun tryTransparentTokenReLogin(handle: Long): AuthTokenDto? {
+        if (!lastReusedTokenFromCache) return null
+        lastReusedTokenFromCache = false
+        val freshToken = runCatching {
+            withContext(ioDispatcher) { gateway.login(handle) }
+        }.getOrNull() ?: return null
+
+        val active = _uiState.value.activeAccount
+        val updatedAccounts = if (active != null) {
+            val updatedAcct = active.copy(
+                authToken = freshToken,
+                refreshToken = freshToken.refreshToken.ifBlank { active.refreshToken },
+            )
+            withContext(ioDispatcher) {
+                sessionRepository.upsertAccount(updatedAcct, makeActive = true)
+            }
+        } else {
+            _uiState.value.accountsState
+        }
+        _uiState.update {
+            it.copy(
+                authToken = freshToken,
+                accountsState = updatedAccounts,
+            )
+        }
+        persistLaunchCacheAsync()
+        return freshToken
+    }
+
+    private suspend fun loadVehiclesInternal(
+        autoFetchStatus: Boolean,
+        silent: Boolean = false,
+    ): Boolean {
         val state = _uiState.value
         val handle = state.activeClientHandle
-        val token = state.authToken
-        if (handle == 0L || token == null) return
+        var token = state.authToken
+        if (handle == 0L || token == null) return false
 
         lastRetryAction = { refreshVehicles() }
-        _uiState.update { it.copy(isLoadingVehicles = true, errorCard = null) }
-        try {
-            val vehicles = withContext(ioDispatcher) { gateway.fetchVehicles(handle, token) }
-            val chosenVin = vehicles.firstOrNull { it.vin == state.selectedVin }?.vin
+        val showLoading = !silent || state.vehicles.isEmpty()
+        if (showLoading) {
+            _uiState.update { it.copy(isLoadingVehicles = true, errorCard = null) }
+        }
+        return try {
+            val vehicles = try {
+                withContext(ioDispatcher) { gateway.fetchVehicles(handle, token) }
+            } catch (e: BetterBlueApiException) {
+                if (e.error.errorType in setOf("invalidVehicleSession", "failedRetryLogin")) {
+                    val refreshedToken = tryTransparentTokenReLogin(handle) ?: throw e
+                    token = refreshedToken
+                    withContext(ioDispatcher) { gateway.fetchVehicles(handle, refreshedToken) }
+                } else {
+                    throw e
+                }
+            }
+            val chosenVin = vehicles.firstOrNull { it.vin == _uiState.value.selectedVin }?.vin
                 ?: vehicles.firstOrNull()?.vin
+            vehiclesUpdatedAtMs = nowProvider()
             _uiState.update {
                 it.copy(
                     vehicles = vehicles,
@@ -871,17 +1500,30 @@ class BetterBlueViewModel(
                     isLoadingVehicles = false,
                 )
             }
-            pushWidgetSnapshot()
+            persistLaunchCacheAsync()
+            pushWidgetSnapshotAsync()
             if (autoFetchStatus && chosenVin != null) {
-                refreshSelectedVehicleStatus(cached = true)
+                refreshSelectedVehicleStatusInternal(
+                    cached = true,
+                    silent = silent && _uiState.value.statusesByVin[chosenVin] != null,
+                    allowFallbackVehicleRefresh = false,
+                )
             }
+            true
         } catch (t: Throwable) {
-            _uiState.update { it.copy(isLoadingVehicles = false, errorCard = mapThrowable(t)) }
+            _uiState.update { current ->
+                current.copy(
+                    isLoadingVehicles = false,
+                    errorCard = if (silent && current.vehicles.isNotEmpty()) current.errorCard else mapThrowable(t),
+                )
+            }
+            false
         }
     }
 
     fun selectVehicle(vin: String) {
         _uiState.update { it.copy(selectedVin = vin) }
+        persistLaunchCacheAsync()
         pushWidgetSnapshotAsync()
         if (_uiState.value.statusesByVin[vin] == null) {
             refreshSelectedVehicleStatus(cached = true)
@@ -897,76 +1539,186 @@ class BetterBlueViewModel(
         viewModelScope.launch {
             val snap = withContext(ioDispatcher) { runCatching { store.load() }.getOrNull() } ?: return@launch
             if (!snap.isSignedIn || snap.vehicles.isEmpty()) return@launch
+            var updatedAny = false
             _uiState.update { current ->
                 if (!current.isSignedIn) return@update current
+                val activeKey = current.activeAccount?.accountKey
+                if (activeKey != null && snap.activeAccountKey != null && snap.activeAccountKey != activeKey) {
+                    return@update current
+                }
+                for ((vin, patches) in snap.activePatchesByVin) {
+                    if (patches.isNotEmpty()) {
+                        val dest = activeOptimisticPatches.getOrPut(vin) { mutableMapOf() }
+                        patches.forEach { (domain, patch) ->
+                            val existing = dest[domain]
+                            if (existing == null || patch.sentAtMs > existing.sentAtMs) {
+                                dest[domain] = patch
+                            }
+                        }
+                    }
+                }
                 val mergedStatuses = current.statusesByVin.toMutableMap()
                 for (v in snap.vehicles) {
                     val incoming = v.status ?: continue
                     val existing = mergedStatuses[v.vin]
                     if (existing == null || incoming.lastUpdatedMs >= existing.lastUpdatedMs) {
                         mergedStatuses[v.vin] = incoming
+                        updatedAny = true
                     }
                 }
                 current.copy(statusesByVin = mergedStatuses)
+            }
+            if (updatedAny) {
+                persistLaunchCacheAsync()
             }
         }
     }
 
     fun refreshSelectedVehicleStatus(cached: Boolean) {
         val state = _uiState.value
-        val vehicle = state.selectedVehicle ?: return
-        val handle = state.activeClientHandle
-        val token = state.authToken
-        if (handle == 0L || token == null || state.isRefreshingStatus) return
+        if (state.selectedVehicle == null) return
+        if (state.isRefreshingStatus) return
+        if (!state.isLiveConnected && !state.hasCachedSession && !state.isRestoringSession) return
+
+        viewModelScope.launch {
+            refreshSelectedVehicleStatusInternal(
+                cached = cached,
+                silent = false,
+                allowFallbackVehicleRefresh = true,
+            )
+        }
+    }
+
+    private suspend fun refreshSelectedVehicleStatusInternal(
+        cached: Boolean,
+        silent: Boolean,
+        allowFallbackVehicleRefresh: Boolean,
+    ) {
+        val initialState = _uiState.value
+        val initialVehicle = initialState.selectedVehicle ?: return
+        if (!silent && initialState.isRefreshingStatus) return
+        if (silent && (initialState.isRefreshingStatus || initialState.isBackgroundSyncing)) return
 
         lastRetryAction = { refreshSelectedVehicleStatus(cached) }
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isRefreshingStatus = true,
-                    isLiveWaking = !cached,
-                    errorCard = null,
-                    commandStageLabel = if (cached) null else "Waking ${vehicle.model} modem… (this can take up to 30s)",
+        _uiState.update {
+            it.copy(
+                isRefreshingStatus = if (silent) it.isRefreshingStatus else true,
+                isBackgroundSyncing = if (silent) true else it.isBackgroundSyncing,
+                isLiveWaking = !cached,
+                errorCard = if (silent) it.errorCard else null,
+                commandStageLabel = if (cached) null else "Waking ${initialVehicle.model} modem… (this can take up to 30s)",
+            )
+        }
+
+        if (!ensureSessionReady()) {
+            _uiState.update { current ->
+                current.copy(
+                    isRefreshingStatus = false,
+                    isBackgroundSyncing = false,
+                    isLiveWaking = false,
+                    commandStageLabel = null,
+                    errorCard = if (silent && current.statusesByVin[initialVehicle.vin] != null) {
+                        current.errorCard
+                    } else if (!silent) {
+                        UserFeedbackError(
+                            title = "Connection failed",
+                            message = "Unable to connect right now. Check your connection and try again.",
+                            action = RecoveryAction.RETRY,
+                        )
+                    } else {
+                        current.errorCard
+                    },
                 )
             }
-            try {
-                val rawStatus = withContext(ioDispatcher) {
+            return
+        }
+
+        val liveState = _uiState.value
+        var vehicle = liveState.selectedVehicle ?: initialVehicle
+        val handle = liveState.activeClientHandle
+        var token = liveState.authToken ?: return
+
+        try {
+            val rawStatus = try {
+                withContext(ioDispatcher) {
                     gateway.fetchVehicleStatus(handle, vehicle, token, cached)
                 }
-                val reconciled = reconcileWithOptimisticPatches(vehicle.vin, rawStatus)
-                _uiState.update { current ->
-                    current.copy(
-                        statusesByVin = current.statusesByVin + (vehicle.vin to reconciled),
-                        isRefreshingStatus = false,
-                        isLiveWaking = false,
-                        commandStageLabel = null,
-                        statusBanner = if (cached) null else "Live status updated",
-                    )
+            } catch (e: BetterBlueApiException) {
+                when {
+                    e.error.errorType in setOf("invalidVehicleSession", "failedRetryLogin") && lastReusedTokenFromCache -> {
+                        val refreshedToken = tryTransparentTokenReLogin(handle) ?: throw e
+                        token = refreshedToken
+                        withContext(ioDispatcher) {
+                            gateway.fetchVehicleStatus(handle, vehicle, refreshedToken, cached)
+                        }
+                    }
+
+                    allowFallbackVehicleRefresh -> {
+                        // Cached VehicleDto metadata (regId/vehicleKey) may have changed — refresh list once and retry
+                        val reloaded = loadVehiclesInternal(autoFetchStatus = false, silent = true)
+                        val latestState = _uiState.value
+                        val updatedVehicle = latestState.vehicles.firstOrNull { it.vin == vehicle.vin }
+                            ?: latestState.selectedVehicle
+                        val latestToken = latestState.authToken ?: token
+                        if (reloaded && updatedVehicle != null) {
+                            vehicle = updatedVehicle
+                            withContext(ioDispatcher) {
+                                gateway.fetchVehicleStatus(handle, updatedVehicle, latestToken, cached)
+                            }
+                        } else {
+                            throw e
+                        }
+                    }
+
+                    else -> throw e
                 }
-                pushWidgetSnapshot()
-                if (reconciled.hasCoordinates) {
-                    resolveVehicleAddress(vehicle.vin, reconciled.location.latitude, reconciled.location.longitude)
-                }
-            } catch (t: Throwable) {
-                _uiState.update {
-                    it.copy(
-                        isRefreshingStatus = false,
-                        isLiveWaking = false,
-                        commandStageLabel = null,
-                        errorCard = mapThrowable(t),
-                    )
-                }
+            }
+            val reconciled = reconcileWithOptimisticPatches(vehicle.vin, rawStatus, nowProvider())
+            _uiState.update { current ->
+                current.copy(
+                    statusesByVin = current.statusesByVin + (vehicle.vin to reconciled),
+                    isRefreshingStatus = false,
+                    isBackgroundSyncing = false,
+                    isLiveWaking = false,
+                    commandStageLabel = null,
+                    statusBanner = if (cached || silent) null else "Live status updated",
+                )
+            }
+            persistLaunchCacheAsync()
+            pushWidgetSnapshotAsync()
+            if (reconciled.hasCoordinates) {
+                resolveVehicleAddress(vehicle.vin, reconciled.location.latitude, reconciled.location.longitude)
+            }
+        } catch (t: Throwable) {
+            _uiState.update { current ->
+                current.copy(
+                    isRefreshingStatus = false,
+                    isBackgroundSyncing = false,
+                    isLiveWaking = false,
+                    commandStageLabel = null,
+                    errorCard = if (silent && current.statusesByVin[vehicle.vin] != null) {
+                        current.errorCard
+                    } else {
+                        mapThrowable(t)
+                    },
+                )
             }
         }
     }
 
     private fun resolveVehicleAddress(vin: String, lat: Double, lng: Double) {
+        val existing = cachedAddressesByVin[vin]
+        if (existing != null && existing.isNear(lat, lng, maxMeters = 50.0) && _uiState.value.addressesByVin[vin] != null) {
+            return
+        }
         viewModelScope.launch {
             val resolved = withContext(ioDispatcher) {
                 runCatching { locationResolver.resolveAddress(lat, lng) }.getOrNull()
             }
             if (!resolved.isNullOrBlank()) {
+                cachedAddressesByVin[vin] = CachedAddress(address = resolved, latitude = lat, longitude = lng)
                 _uiState.update { it.copy(addressesByVin = it.addressesByVin + (vin to resolved)) }
+                persistLaunchCacheAsync()
             }
         }
     }
@@ -974,9 +1726,8 @@ class BetterBlueViewModel(
     fun sendCommand(command: VehicleCommandDto, label: String, autoRefreshAfter: Boolean = false) {
         val state = _uiState.value
         val vehicle = state.selectedVehicle ?: return
-        val handle = state.activeClientHandle
-        val token = state.authToken
-        if (handle == 0L || token == null || state.activeCommandType != null) return
+        if (state.activeCommandType != null) return
+        if (!state.isLiveConnected && !state.hasCachedSession && !state.isRestoringSession) return
 
         val previousStatus = state.statusesByVin[vehicle.vin]
         val domain = OptimisticStatusReconciler.commandDomain(command.type)
@@ -984,7 +1735,7 @@ class BetterBlueViewModel(
             OptimisticStatusReconciler.OptimisticPatch(
                 domain = it,
                 command = command,
-                sentAtMs = System.currentTimeMillis(),
+                sentAtMs = nowProvider(),
                 baselineSyncDateMs = previousStatus?.syncDateMs,
             )
         }
@@ -1008,10 +1759,19 @@ class BetterBlueViewModel(
                     },
                 )
             }
-            pushWidgetSnapshot()
+            pushWidgetSnapshotAsync()
             try {
+                if (!ensureSessionReady()) {
+                    throw IllegalStateException("Session is still connecting. Please try again.")
+                }
+                val liveState = _uiState.value
+                val handle = liveState.activeClientHandle
+                val token = liveState.authToken
+                    ?: throw IllegalStateException("Not signed in. Please sign in again.")
+                val targetVehicle = liveState.vehicles.firstOrNull { it.vin == vehicle.vin } ?: vehicle
+
                 withContext(ioDispatcher) {
-                    gateway.sendCommand(handle, vehicle, token, command)
+                    gateway.sendCommand(handle, targetVehicle, token, command)
                 }
                 _uiState.update {
                     it.copy(
@@ -1019,21 +1779,23 @@ class BetterBlueViewModel(
                         commandStageLabel = null,
                     )
                 }
-                pushWidgetSnapshot()
+                persistLaunchCacheAsync()
+                pushWidgetSnapshotAsync()
                 if (autoRefreshAfter) {
                     val freshStatus = runCatching {
                         withContext(ioDispatcher) {
-                            gateway.fetchVehicleStatus(handle, vehicle, token, true)
+                            gateway.fetchVehicleStatus(handle, targetVehicle, token, true)
                         }
                     }.getOrNull()
                     if (freshStatus != null) {
-                        val reconciled = reconcileWithOptimisticPatches(vehicle.vin, freshStatus)
+                        val reconciled = reconcileWithOptimisticPatches(vehicle.vin, freshStatus, nowProvider())
                         _uiState.update { current ->
                             current.copy(
                                 statusesByVin = current.statusesByVin + (vehicle.vin to reconciled),
                             )
                         }
-                        pushWidgetSnapshot()
+                        persistLaunchCacheAsync()
+                        pushWidgetSnapshotAsync()
                     }
                 }
             } catch (t: Throwable) {
@@ -1059,7 +1821,8 @@ class BetterBlueViewModel(
                         errorCard = mapThrowable(t),
                     )
                 }
-                pushWidgetSnapshot()
+                persistLaunchCacheAsync()
+                pushWidgetSnapshotAsync()
             }
         }
     }
@@ -1091,27 +1854,49 @@ class BetterBlueViewModel(
         )
     }
 
-    fun fetchEvTrips() {
+    fun fetchEvTrips(silent: Boolean = false) {
         val state = _uiState.value
         val vehicle = state.selectedVehicle ?: return
-        val handle = state.activeClientHandle
-        val token = state.authToken
-        if (handle == 0L || token == null || state.isLoadingTrips) return
+        if (state.isLoadingTrips) return
+        if (!state.isLiveConnected && !state.hasCachedSession && !state.isRestoringSession) return
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingTrips = true, errorCard = null) }
+            if (!silent) {
+                _uiState.update { it.copy(isLoadingTrips = true, errorCard = null) }
+            }
+            if (!ensureSessionReady()) {
+                if (!silent) {
+                    _uiState.update { it.copy(isLoadingTrips = false) }
+                }
+                return@launch
+            }
+            val liveState = _uiState.value
+            val handle = liveState.activeClientHandle
+            val token = liveState.authToken ?: return@launch
+            val targetVehicle = liveState.vehicles.firstOrNull { it.vin == vehicle.vin } ?: vehicle
             try {
                 val trips = withContext(ioDispatcher) {
-                    gateway.fetchEvTripSummary(handle, vehicle, token)
+                    gateway.fetchEvTripSummary(handle, targetVehicle, token)
                 }
+                tripsRefreshedThisSession.add(vehicle.vin)
                 _uiState.update {
                     it.copy(
                         tripsByVin = it.tripsByVin + (vehicle.vin to trips),
                         isLoadingTrips = false,
                     )
                 }
+                persistLaunchCacheAsync()
             } catch (t: Throwable) {
-                _uiState.update { it.copy(isLoadingTrips = false, errorCard = mapThrowable(t)) }
+                _uiState.update { current ->
+                    current.copy(
+                        isLoadingTrips = false,
+                        errorCard = if (silent && current.tripsByVin[vehicle.vin]?.isNotEmpty() == true) {
+                            current.errorCard
+                        } else {
+                            mapThrowable(t)
+                        },
+                    )
+                }
             }
         }
     }
@@ -1119,15 +1904,22 @@ class BetterBlueViewModel(
     fun loadSurroundViewCaptures() {
         val state = _uiState.value
         val vehicle = state.selectedVehicle ?: return
-        val handle = state.activeClientHandle
-        val token = state.authToken
-        if (handle == 0L || token == null || state.isLoadingSurroundView) return
+        if (state.isLoadingSurroundView) return
+        if (!state.isLiveConnected && !state.hasCachedSession && !state.isRestoringSession) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingSurroundView = true, errorCard = null) }
+            if (!ensureSessionReady()) {
+                _uiState.update { it.copy(isLoadingSurroundView = false) }
+                return@launch
+            }
+            val liveState = _uiState.value
+            val handle = liveState.activeClientHandle
+            val token = liveState.authToken ?: return@launch
+            val targetVehicle = liveState.vehicles.firstOrNull { it.vin == vehicle.vin } ?: vehicle
             try {
                 val captures = withContext(ioDispatcher) {
-                    gateway.fetchSurroundViewCaptures(handle, vehicle, token)
+                    gateway.fetchSurroundViewCaptures(handle, targetVehicle, token)
                 }
                 _uiState.update {
                     it.copy(
@@ -1144,15 +1936,22 @@ class BetterBlueViewModel(
     fun loadSurroundViewImagery(capture: SurroundViewCaptureDto) {
         val state = _uiState.value
         val vehicle = state.selectedVehicle ?: return
-        val handle = state.activeClientHandle
-        val token = state.authToken
-        if (handle == 0L || token == null || capture.isLoaded) return
+        if (capture.isLoaded) return
+        if (!state.isLiveConnected && !state.hasCachedSession && !state.isRestoringSession) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingSurroundView = true, errorCard = null) }
+            if (!ensureSessionReady()) {
+                _uiState.update { it.copy(isLoadingSurroundView = false) }
+                return@launch
+            }
+            val liveState = _uiState.value
+            val handle = liveState.activeClientHandle
+            val token = liveState.authToken ?: return@launch
+            val targetVehicle = liveState.vehicles.firstOrNull { it.vin == vehicle.vin } ?: vehicle
             try {
                 val loaded = withContext(ioDispatcher) {
-                    gateway.fetchSurroundViewImagery(handle, capture, vehicle, token)
+                    gateway.fetchSurroundViewImagery(handle, capture, targetVehicle, token)
                 }
                 _uiState.update { current ->
                     val existing = current.surroundViewByVin[vehicle.vin].orEmpty()
@@ -1171,9 +1970,8 @@ class BetterBlueViewModel(
     fun requestNewSurroundViewCapture() {
         val state = _uiState.value
         val vehicle = state.selectedVehicle ?: return
-        val handle = state.activeClientHandle
-        val token = state.authToken
-        if (handle == 0L || token == null || state.isRequestingSurroundCapture) return
+        if (state.isRequestingSurroundCapture) return
+        if (!state.isLiveConnected && !state.hasCachedSession && !state.isRestoringSession) return
 
         viewModelScope.launch {
             _uiState.update {
@@ -1183,9 +1981,22 @@ class BetterBlueViewModel(
                     errorCard = null,
                 )
             }
+            if (!ensureSessionReady()) {
+                _uiState.update {
+                    it.copy(
+                        isRequestingSurroundCapture = false,
+                        commandStageLabel = null,
+                    )
+                }
+                return@launch
+            }
+            val liveState = _uiState.value
+            val handle = liveState.activeClientHandle
+            val token = liveState.authToken ?: return@launch
+            val targetVehicle = liveState.vehicles.firstOrNull { it.vin == vehicle.vin } ?: vehicle
             try {
                 withContext(ioDispatcher) {
-                    gateway.requestSurroundViewCapture(handle, vehicle, token)
+                    gateway.requestSurroundViewCapture(handle, targetVehicle, token)
                 }
                 _uiState.update {
                     it.copy(
@@ -1410,6 +2221,8 @@ class BetterBlueViewModel(
             }
             result.fold(
                 onSuccess = { savedPhoto ->
+                    CarPhotoBitmapCache.evictPath(savedPhoto.originalPath)
+                    savedPhoto.cutoutPath?.let(CarPhotoBitmapCache::evictPath)
                     updatePreferences { prefs ->
                         prefs.copy(customCarPhotos = prefs.customCarPhotos + (draft.vin to savedPhoto))
                     }
@@ -1446,6 +2259,9 @@ class BetterBlueViewModel(
     }
 
     fun resetCustomCarPhoto(vin: String) {
+        val existingPhoto = _uiState.value.preferences.customCarPhotos[vin]
+        existingPhoto?.originalPath?.let(CarPhotoBitmapCache::evictPath)
+        existingPhoto?.cutoutPath?.let(CarPhotoBitmapCache::evictPath)
         viewModelScope.launch {
             carPhotoProcessor?.let { processor ->
                 withContext(ioDispatcher) { processor.deletePhotos(vin) }
@@ -1462,7 +2278,98 @@ class BetterBlueViewModel(
         _uiState.update { it.copy(preferences = updated) }
         viewModelScope.launch {
             withContext(ioDispatcher) { sessionRepository.savePreferences(updated) }
+            persistLaunchCacheNow()
             pushWidgetSnapshot()
+        }
+    }
+
+    private fun persistLaunchCacheAsync() {
+        if (launchCacheStore == null) return
+        viewModelScope.launch {
+            persistLaunchCacheNow()
+        }
+    }
+
+    private suspend fun persistLaunchCacheNow(
+        removedAccountKeys: Set<String> = emptySet(),
+        clearedAccountKeys: Set<String> = emptySet(),
+    ) {
+        val store = launchCacheStore ?: return
+        val state = _uiState.value
+        val previous = runCatching { store.peekSync() }.getOrNull()
+        val prevAccounts = previous?.accounts.orEmpty()
+        val activeKey = state.activeAccount?.accountKey
+
+        val updatedAccounts = linkedMapOf<String, CachedAccountSnapshot>()
+        for (acct in state.accountsState.accounts) {
+            if (acct.accountKey in removedAccountKeys) continue
+            val isCleared = acct.accountKey in clearedAccountKeys
+            val isActive = acct.accountKey == activeKey
+            val prevAcct = prevAccounts[acct.accountKey]
+            val hasPersistentAuth = !isCleared && (
+                !acct.encryptedCredentials.isNullOrBlank() ||
+                    !acct.refreshToken.isNullOrBlank() ||
+                    !acct.authToken?.refreshToken.isNullOrBlank()
+                )
+            val expiresAtMs = if (isCleared) null else acct.authToken?.expiresAtMs
+
+            updatedAccounts[acct.accountKey] = when {
+                isCleared -> CachedAccountSnapshot(
+                    accountKey = acct.accountKey,
+                    brand = acct.brand,
+                    region = acct.region,
+                    username = acct.username,
+                    staySignedIn = false,
+                    hasPersistentAuth = false,
+                    authTokenExpiresAtMs = null,
+                )
+
+                isActive -> CachedAccountSnapshot(
+                    accountKey = acct.accountKey,
+                    brand = acct.brand,
+                    region = acct.region,
+                    username = acct.username,
+                    staySignedIn = acct.staySignedIn,
+                    hasPersistentAuth = hasPersistentAuth,
+                    authTokenExpiresAtMs = expiresAtMs,
+                    vehicles = state.vehicles,
+                    selectedVin = state.selectedVehicle?.vin,
+                    vehiclesUpdatedAtMs = vehiclesUpdatedAtMs,
+                    statusesByVin = state.statusesByVin,
+                    addressesByVin = cachedAddressesByVin.toMap(),
+                    tripsByVin = state.tripsByVin,
+                    optionalFeatures = state.optionalFeatures,
+                )
+
+                prevAcct != null -> prevAcct.copy(
+                    brand = acct.brand,
+                    region = acct.region,
+                    username = acct.username,
+                    staySignedIn = acct.staySignedIn,
+                    hasPersistentAuth = hasPersistentAuth,
+                    authTokenExpiresAtMs = expiresAtMs,
+                )
+
+                else -> CachedAccountSnapshot(
+                    accountKey = acct.accountKey,
+                    brand = acct.brand,
+                    region = acct.region,
+                    username = acct.username,
+                    staySignedIn = acct.staySignedIn,
+                    hasPersistentAuth = hasPersistentAuth,
+                    authTokenExpiresAtMs = expiresAtMs,
+                )
+            }
+        }
+
+        val snapshot = LaunchCacheSnapshot(
+            activeAccountKey = activeKey,
+            knownEmptyAccounts = state.accountsState.accounts.isEmpty(),
+            preferences = state.preferences,
+            accounts = updatedAccounts,
+        )
+        withContext(ioDispatcher) {
+            runCatching { store.save(snapshot) }
         }
     }
 
@@ -1525,6 +2432,7 @@ class BetterBlueViewModel(
             sessionRepository.upsertAccount(updated, makeActive = true)
         }
         _uiState.update { it.copy(accountsState = newState) }
+        persistLaunchCacheAsync()
     }
 
     private suspend fun releaseActiveClient() {
@@ -1601,6 +2509,7 @@ class BetterBlueViewModel(
         private val widgetSnapshotStore: WidgetSnapshotStore? = null,
         private val widgetRefresher: WidgetRefresher? = null,
         private val shortcutPublisher: AssistantShortcutPublisher? = null,
+        private val launchCacheStore: LaunchCacheStore? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T = BetterBlueViewModel(
@@ -1613,6 +2522,7 @@ class BetterBlueViewModel(
             widgetSnapshotStore = widgetSnapshotStore,
             widgetRefresher = widgetRefresher,
             shortcutPublisher = shortcutPublisher,
+            launchCacheStore = launchCacheStore,
         ) as T
     }
 }

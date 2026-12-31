@@ -57,6 +57,7 @@ class MainActivity : FragmentActivity() {
             widgetSnapshotStore = app.createWidgetSnapshotStore(),
             widgetRefresher = app.createWidgetRefresher(),
             shortcutPublisher = app.createShortcutPublisher(),
+            launchCacheStore = app.createLaunchCacheStore(),
         )
     }
 

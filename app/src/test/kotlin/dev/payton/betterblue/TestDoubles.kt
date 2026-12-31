@@ -37,6 +37,8 @@ import dev.payton.betterblue.data.CarPhotoProcessor
 import dev.payton.betterblue.data.CredentialVault
 import dev.payton.betterblue.data.CustomCarPhoto
 import dev.payton.betterblue.data.CutoutPreviewResult
+import dev.payton.betterblue.data.LaunchCacheSnapshot
+import dev.payton.betterblue.data.LaunchCacheStore
 import dev.payton.betterblue.data.LocationAddressResolver
 import dev.payton.betterblue.data.MaskBrushAction
 import dev.payton.betterblue.data.MaskBrushStroke
@@ -49,6 +51,7 @@ import dev.payton.betterblue.data.VehicleSummaryPrinter
 import dev.payton.betterblue.widget.WidgetRefresher
 import dev.payton.betterblue.widget.WidgetSnapshotStore
 import dev.payton.betterblue.widget.WidgetStateSnapshot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -71,6 +74,13 @@ class FakeBetterBlueGateway : BetterBlueGateway {
     var surroundCaptureRequests = 0
     var failNextCommand = false
     var lastCachedFlag: Boolean? = null
+    var loginCalls = 0
+    var fetchVehiclesCalls = 0
+    var fetchStatusCalls = 0
+    var failNextLoginWithError: Throwable? = null
+    var failNextStatusWithError: Throwable? = null
+    var loginGate: CompletableDeferred<Unit>? = null
+    var fetchVehiclesGate: CompletableDeferred<Unit>? = null
 
     private var handleSeq = 10L
 
@@ -119,6 +129,12 @@ class FakeBetterBlueGateway : BetterBlueGateway {
     override suspend fun registerDevice(handle: Long): String = nextDeviceId
 
     override suspend fun login(handle: Long): AuthTokenDto {
+        loginCalls++
+        loginGate?.await()
+        failNextLoginWithError?.let { err ->
+            failNextLoginWithError = null
+            throw err
+        }
         emitEvent(
             BridgeEvent.HttpLog(
                 HttpLogDto(
@@ -183,8 +199,11 @@ class FakeBetterBlueGateway : BetterBlueGateway {
         expiresAt = (System.currentTimeMillis() + 3_600_000L).toDouble(),
     )
 
-    override suspend fun fetchVehicles(handle: Long, authToken: AuthTokenDto): List<VehicleDto> =
-        vehiclesToReturn
+    override suspend fun fetchVehicles(handle: Long, authToken: AuthTokenDto): List<VehicleDto> {
+        fetchVehiclesCalls++
+        fetchVehiclesGate?.await()
+        return vehiclesToReturn
+    }
 
     override suspend fun fetchVehicleStatus(
         handle: Long,
@@ -192,7 +211,12 @@ class FakeBetterBlueGateway : BetterBlueGateway {
         authToken: AuthTokenDto,
         cached: Boolean,
     ): VehicleStatusDto {
+        fetchStatusCalls++
         lastCachedFlag = cached
+        failNextStatusWithError?.let { err ->
+            failNextStatusWithError = null
+            throw err
+        }
         return statusToReturn
     }
 
@@ -302,20 +326,47 @@ class InMemorySessionRepository : SessionRepository {
 class FakeCredentialVault : CredentialVault {
     private val map = mutableMapOf<String, AccountCredentials>()
     private var seq = 1
+    var encryptCalls = 0
+    var decryptCalls = 0
 
     override fun encrypt(credentials: AccountCredentials): String {
+        encryptCalls++
         val token = "enc-${seq++}"
         map[token] = credentials
         return token
     }
 
-    override fun decrypt(ciphertext: String): AccountCredentials? = map[ciphertext]
+    override fun decrypt(ciphertext: String): AccountCredentials? {
+        decryptCalls++
+        return map[ciphertext]
+    }
 }
 
 class FakeLocationResolver(
     var addressToReturn: String? = "1600 Amphitheatre Pkwy, Mountain View",
 ) : LocationAddressResolver {
-    override suspend fun resolveAddress(latitude: Double, longitude: Double): String? = addressToReturn
+    var resolveCalls = 0
+    override suspend fun resolveAddress(latitude: Double, longitude: Double): String? {
+        resolveCalls++
+        return addressToReturn
+    }
+}
+
+class InMemoryLaunchCacheStore(
+    initial: LaunchCacheSnapshot? = null,
+) : LaunchCacheStore {
+    var snapshot: LaunchCacheSnapshot? = initial
+    var saveCount: Int = 0
+
+    override fun peekSync(): LaunchCacheSnapshot? = snapshot
+    override fun preload(): LaunchCacheSnapshot? = snapshot
+    override fun save(snapshot: LaunchCacheSnapshot) {
+        this.snapshot = snapshot
+        saveCount++
+    }
+    override fun clear() {
+        snapshot = null
+    }
 }
 
 class FakeNetworkMonitor(initialOnline: Boolean = true) : NetworkStatusMonitor {
@@ -485,10 +536,13 @@ class TestBetterBlueApplication : BetterBlueApplication() {
     val fakeCarPhotoProcessor = FakeCarPhotoProcessor()
     val fakeBiometricConfirmer = FakeBiometricConfirmer()
     val fakeWidgetStore = InMemoryWidgetSnapshotStore()
+    val fakeLaunchCache = InMemoryLaunchCacheStore()
     val recordingWidgetRefresher = RecordingWidgetRefresher()
     val recordingShortcutPublisher = RecordingShortcutPublisher()
     val enqueuedWidgetCommands = mutableListOf<Pair<String?, String>>()
     val enqueuedWidgetRefreshes = mutableListOf<String?>()
+
+    override fun warmUpStartupCaches() = Unit
 
     override fun createGateway(): BetterBlueGateway = fakeGateway
     override fun createSessionRepository(): SessionRepository = fakeSessions
@@ -501,6 +555,7 @@ class TestBetterBlueApplication : BetterBlueApplication() {
     override fun createWidgetSnapshotStore(): WidgetSnapshotStore = fakeWidgetStore
     override fun createWidgetRefresher(): WidgetRefresher = recordingWidgetRefresher
     override fun createShortcutPublisher(): AssistantShortcutPublisher = recordingShortcutPublisher
+    override fun createLaunchCacheStore(): LaunchCacheStore = fakeLaunchCache
     override fun enqueueWidgetCommand(vin: String?, commandType: String) {
         enqueuedWidgetCommands.add(vin to commandType)
     }

@@ -2,13 +2,20 @@ package dev.payton.betterblue.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -31,6 +38,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AcUnit
@@ -68,6 +76,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -116,15 +126,21 @@ fun VehicleSidebarPane(
             )
         }
         if (state.vehicles.isEmpty()) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(20.dp),
-            ) {
-                Text(
-                    text = if (state.isLoadingVehicles) "Loading vehicles…" else "No vehicles found",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            if (state.isLoadingVehicles || state.isRestoringSession || state.isAuthenticating) {
+                VehicleSidebarSkeleton(
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                 )
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(20.dp),
+                ) {
+                    Text(
+                        text = "No vehicles found",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         } else {
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -219,6 +235,7 @@ fun VehicleCockpitPane(
     showVehicleSwitcherPill: Boolean,
     includeDetailsBelow: Boolean,
     onSelectVehicle: (String) -> Unit,
+    onRefreshVehicles: () -> Unit = {},
     onRefreshStatus: (Boolean) -> Unit,
     onSendCommand: (VehicleCommandDto, String) -> Unit,
     onRequestCommandConfirmation: (PendingConfirmedAction) -> Unit,
@@ -237,10 +254,14 @@ fun VehicleCockpitPane(
     val vehicle = state.selectedVehicle
     val status = state.selectedStatus
     val scrollState = rememberScrollState()
+    val isHydratingEmptyGarage = vehicle == null &&
+        (state.isLoadingVehicles || state.isRestoringSession || state.isAuthenticating)
 
     PullToRefreshBox(
         isRefreshing = state.isRefreshingStatus,
-        onRefresh = { onRefreshStatus(true) },
+        onRefresh = {
+            if (vehicle != null) onRefreshStatus(true) else onRefreshVehicles()
+        },
         modifier = modifier.fillMaxSize().testTag("vehicle_cockpit_pane"),
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -252,21 +273,23 @@ fun VehicleCockpitPane(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
             ) {
                 if (vehicle == null) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                    if (isHydratingEmptyGarage) {
+                        VehicleCockpitSkeleton(includeDetailsBelow = includeDetailsBelow)
+                    } else {
+                        state.errorCard?.let { error ->
+                            InlineErrorCard(error = error, onAction = onRecoveryAction)
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
                         ) {
-                            if (state.isLoadingVehicles) {
-                                CircularProgressIndicator()
-                                Text("Loading your vehicles…", style = MaterialTheme.typography.titleMedium)
-                            } else {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 Text("No vehicles loaded", style = MaterialTheme.typography.titleMedium)
                                 FilledTonalButton(
-                                    onClick = { onRefreshStatus(true) },
+                                    onClick = onRefreshVehicles,
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
                                         .defaultMinSize(minHeight = 48.dp)
@@ -346,9 +369,12 @@ fun VehicleCockpitPane(
                             QuickActionTile(
                                 title = if (climateRunning) "Stop Climate" else "Climate",
                                 subtitle = if (climateRunning) {
-                                    status?.climateStatus?.temperature?.let {
-                                        "Running · ${state.preferences.temperatureUnit.format(it.value, it.units)}"
-                                    } ?: "Tap to stop"
+                                    "Running · ${
+                                        state.preferences.temperatureUnit.format(
+                                            status.climateStatus.temperature.value,
+                                            status.climateStatus.temperature.units,
+                                        )
+                                    }"
                                 } else {
                                     "Set temp & options"
                                 },
@@ -370,7 +396,7 @@ fun VehicleCockpitPane(
                                 QuickActionTile(
                                     title = if (isCharging) "Stop Charge" else "Start Charge",
                                     subtitle = if (isCharging) {
-                                        status?.evStatus?.plugLabel ?: "Confirm to stop"
+                                        status.evStatus?.plugLabel ?: "Confirm to stop"
                                     } else {
                                         status?.evStatus?.plugLabel ?: "Confirm to start"
                                     },
@@ -449,6 +475,8 @@ fun VehicleDetailsPane(
                     onRequestNewSurroundCapture = onRequestNewSurroundCapture,
                     onHideSurroundView = onHideSurroundView,
                 )
+            } else if (state.isLoadingVehicles || state.isRestoringSession || state.isAuthenticating) {
+                VehicleDetailsSkeleton()
             } else {
                 Text(
                     text = "Select a vehicle to view location, health, and 360° surround view.",
@@ -840,6 +868,252 @@ private fun QuickActionTile(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberSkeletonPulseAlpha(): Float {
+    val transition = rememberInfiniteTransition(label = "vehicle_skeleton_pulse")
+    val alpha by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.95f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "vehicle_skeleton_alpha",
+    )
+    return alpha
+}
+
+/**
+ * Material 3 skeleton mirroring the Vehicle Cockpit layout while refreshing
+ * an uncached garage (e.g., first sign-in or freshly cleared cache).
+ */
+@Composable
+private fun VehicleCockpitSkeleton(
+    includeDetailsBelow: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val pulseAlpha = rememberSkeletonPulseAlpha()
+    val blockStrong = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = pulseAlpha)
+    val blockSoft = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = pulseAlpha)
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = "Loading vehicle dashboard" }
+            .testTag("vehicle_cockpit_skeleton"),
+    ) {
+        // 1. Header title & freshness placeholders
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(start = 4.dp, top = 8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(184.dp)
+                    .height(28.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(blockStrong),
+            )
+            Box(
+                modifier = Modifier
+                    .width(132.dp)
+                    .height(14.dp)
+                    .clip(CircleShape)
+                    .background(blockSoft),
+            )
+        }
+
+        // 2. Hero car showcase stage placeholder
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(196.dp)
+                .clip(MaterialTheme.shapes.extraLarge)
+                .background(blockSoft),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.68f)
+                    .height(88.dp)
+                    .clip(MaterialTheme.shapes.extraLarge)
+                    .background(blockStrong),
+            )
+        }
+
+        // 3. Horizontal charge bar placeholder
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(78.dp)
+                        .height(34.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(blockStrong),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(56.dp)
+                        .height(20.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(blockSoft),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(12.dp)
+                    .clip(CircleShape)
+                    .background(blockStrong),
+            )
+            Box(
+                modifier = Modifier
+                    .width(116.dp)
+                    .height(14.dp)
+                    .clip(CircleShape)
+                    .background(blockSoft),
+            )
+        }
+
+        // 4. 2x2 Quick-Action tile placeholders
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            repeat(2) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    repeat(2) {
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = blockSoft,
+                            modifier = Modifier.weight(1f).height(84.dp),
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.padding(14.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(blockStrong),
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(72.dp)
+                                            .height(14.dp)
+                                            .clip(CircleShape)
+                                            .background(blockStrong),
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .width(96.dp)
+                                            .height(10.dp)
+                                            .clip(CircleShape)
+                                            .background(blockStrong.copy(alpha = pulseAlpha * 0.7f)),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Location map card placeholder on compact single-pane layouts
+        if (includeDetailsBelow) {
+            VehicleDetailsSkeleton()
+        }
+    }
+}
+
+@Composable
+private fun VehicleDetailsSkeleton(modifier: Modifier = Modifier) {
+    val pulseAlpha = rememberSkeletonPulseAlpha()
+    val blockStrong = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = pulseAlpha)
+    val blockSoft = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = pulseAlpha)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(176.dp)
+            .clip(MaterialTheme.shapes.large)
+            .background(blockSoft),
+    ) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(12.dp)
+                .width(164.dp)
+                .height(26.dp)
+                .clip(MaterialTheme.shapes.small)
+                .background(blockStrong),
+        )
+    }
+}
+
+@Composable
+private fun VehicleSidebarSkeleton(modifier: Modifier = Modifier) {
+    val pulseAlpha = rememberSkeletonPulseAlpha()
+    val blockStrong = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = pulseAlpha)
+    val blockSoft = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = pulseAlpha)
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier,
+    ) {
+        repeat(2) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = blockSoft,
+                modifier = Modifier.fillMaxWidth().height(64.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(14.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(blockStrong),
+                    )
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(110.dp)
+                                .height(14.dp)
+                                .clip(CircleShape)
+                                .background(blockStrong),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(64.dp)
+                                .height(10.dp)
+                                .clip(CircleShape)
+                                .background(blockStrong.copy(alpha = pulseAlpha * 0.7f)),
+                        )
+                    }
                 }
             }
         }

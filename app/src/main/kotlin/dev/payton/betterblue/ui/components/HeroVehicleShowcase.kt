@@ -1,6 +1,5 @@
 package dev.payton.betterblue.ui.components
 
-import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -76,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.payton.betterblue.bridge.VehicleDto
 import dev.payton.betterblue.bridge.VehicleStatusDto
+import dev.payton.betterblue.data.CarPhotoBitmapCache
 import dev.payton.betterblue.data.CustomCarPhoto
 import dev.payton.betterblue.data.DistanceDisplayUnit
 import dev.payton.betterblue.data.VehicleImageMatcher
@@ -88,7 +88,6 @@ import dev.payton.betterblue.ui.theme.targetAxes
 import dev.payton.betterblue.ui.theme.variableGoogleSansFlexFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -303,19 +302,23 @@ fun VehicleCarImage(
     modifier: Modifier = Modifier,
 ) {
     val activePath = customPhoto?.activePath
+    val updatedAtMs = customPhoto?.updatedAtMs ?: 0L
+    val cachedBitmap = remember(activePath, updatedAtMs) {
+        activePath?.takeIf { it.isNotBlank() }
+            ?.let { CarPhotoBitmapCache.get(it, updatedAtMs)?.asImageBitmap() }
+    }
     val customBitmap by produceState<ImageBitmap?>(
-        initialValue = null,
+        initialValue = cachedBitmap,
         key1 = activePath,
-        key2 = customPhoto?.updatedAtMs,
+        key2 = updatedAtMs,
     ) {
+        if (cachedBitmap != null) {
+            value = cachedBitmap
+            return@produceState
+        }
         value = if (!activePath.isNullOrBlank()) {
             withContext(Dispatchers.Default) {
-                val file = File(activePath)
-                if (file.exists()) {
-                    BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
-                } else {
-                    null
-                }
+                CarPhotoBitmapCache.getOrDecode(activePath, updatedAtMs)?.asImageBitmap()
             }
         } else {
             null

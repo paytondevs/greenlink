@@ -322,13 +322,25 @@ fun BetterBlueApp(
 
         when {
             state.isBootstrapping -> {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                // Keep bootstrap visually calm; only show a subtle indicator if local DataStore
+                // somehow takes longer than 250ms (returning users with LaunchCache skip this completely).
+                var showDelayedSpinner by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    delay(250L)
+                    showDelayedSpinner = true
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .testTag("bootstrap_surface"),
+                ) {
+                    AnimatedVisibility(
+                        visible = showDelayedSpinner,
+                        enter = fadeIn(ExpressiveMotion.defaultEffects()),
                     ) {
                         CircularProgressIndicator()
-                        Text("Starting Greenlink…", style = MaterialTheme.typography.titleMedium)
                     }
                 }
             }
@@ -601,6 +613,7 @@ fun BetterBlueApp(
                                                     showVehicleSwitcherPill = true,
                                                     includeDetailsBelow = true,
                                                     onSelectVehicle = viewModel::selectVehicle,
+                                                    onRefreshVehicles = viewModel::refreshVehicles,
                                                     onRefreshStatus = viewModel::refreshSelectedVehicleStatus,
                                                     onSendCommand = { cmd, lbl -> viewModel.sendCommand(cmd, lbl) },
                                                     onRequestCommandConfirmation = { requestConfirmedAction(it) },
@@ -619,7 +632,7 @@ fun BetterBlueApp(
                                                 AppSection.TRIPS -> TripsListPane(
                                                     state = state,
                                                     includeSummaryHeader = true,
-                                                    onFetchTrips = viewModel::fetchEvTrips,
+                                                    onFetchTrips = { viewModel.fetchEvTrips() },
                                                     onSelectTrip = { expandedTripId = it.id },
                                                     sharedTransitionScope = this@SharedTransitionLayout,
                                                     animatedVisibilityScope = this@AnimatedContent,
@@ -662,6 +675,7 @@ fun BetterBlueApp(
                                                     showVehicleSwitcherPill = true,
                                                     includeDetailsBelow = false,
                                                     onSelectVehicle = viewModel::selectVehicle,
+                                                    onRefreshVehicles = viewModel::refreshVehicles,
                                                     onRefreshStatus = viewModel::refreshSelectedVehicleStatus,
                                                     onSendCommand = { cmd, lbl -> viewModel.sendCommand(cmd, lbl) },
                                                     onRequestCommandConfirmation = { requestConfirmedAction(it) },
@@ -707,6 +721,7 @@ fun BetterBlueApp(
                                                     showVehicleSwitcherPill = false,
                                                     includeDetailsBelow = false,
                                                     onSelectVehicle = viewModel::selectVehicle,
+                                                    onRefreshVehicles = viewModel::refreshVehicles,
                                                     onRefreshStatus = viewModel::refreshSelectedVehicleStatus,
                                                     onSendCommand = { cmd, lbl -> viewModel.sendCommand(cmd, lbl) },
                                                     onRequestCommandConfirmation = { requestConfirmedAction(it) },
@@ -756,6 +771,7 @@ fun BetterBlueApp(
                                                         showVehicleSwitcherPill = true,
                                                         includeDetailsBelow = false,
                                                         onSelectVehicle = viewModel::selectVehicle,
+                                                        onRefreshVehicles = viewModel::refreshVehicles,
                                                         onRefreshStatus = viewModel::refreshSelectedVehicleStatus,
                                                         onSendCommand = { cmd, lbl -> viewModel.sendCommand(cmd, lbl) },
                                                         onRequestCommandConfirmation = { requestConfirmedAction(it) },
@@ -774,7 +790,7 @@ fun BetterBlueApp(
                                                     AppSection.TRIPS -> TripsListPane(
                                                         state = state,
                                                         includeSummaryHeader = false,
-                                                        onFetchTrips = viewModel::fetchEvTrips,
+                                                        onFetchTrips = { viewModel.fetchEvTrips() },
                                                         onSelectTrip = { expandedTripId = it.id },
                                                         sharedTransitionScope = this@SharedTransitionLayout,
                                                         animatedVisibilityScope = this@AnimatedContent,

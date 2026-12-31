@@ -1,5 +1,6 @@
 package dev.payton.betterblue.ui.components
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
@@ -28,6 +29,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,6 +39,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -44,13 +47,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.payton.betterblue.ui.theme.tabular
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.ln
+import kotlin.math.roundToInt
 import kotlin.math.tan
 
 /**
@@ -67,9 +77,25 @@ fun VehicleLocationMapCard(
     onOpenInMaps: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val mapBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = latitude, key2 = longitude) {
+    val context = LocalContext.current
+    val mapKey = remember(latitude, longitude) {
+        OsmMapBitmapCache.keyFor(latitude, longitude, zoom = 15)
+    }
+    val cachedMap = remember(mapKey) {
+        OsmMapBitmapCache.getMemory(mapKey)?.asImageBitmap()
+    }
+    val mapBitmap by produceState<ImageBitmap?>(initialValue = cachedMap, key1 = mapKey) {
+        if (cachedMap != null) {
+            value = cachedMap
+            return@produceState
+        }
         value = withContext(Dispatchers.IO) {
-            fetchCenteredOsmMap(latitude, longitude, zoom = 15)?.asImageBitmap()
+            OsmMapBitmapCache.loadOrFetch(
+                context = context.applicationContext,
+                lat = latitude,
+                lon = longitude,
+                zoom = 15,
+            )?.asImageBitmap()
         }
     }
 
@@ -185,7 +211,76 @@ fun VehicleLocationMapCard(
     }
 }
 
-private fun fetchCenteredOsmMap(lat: Double, lon: Double, zoom: Int): Bitmap? = runCatching {
+/**
+ * Two-tier (in-memory LRU + cacheDir PNG) cache for cropped 512x288 vehicle
+ * location map mosaics, with concurrent 3x3 OSM tile fetching on cache miss.
+ */
+internal object OsmMapBitmapCache {
+    private const val CACHE_DIR_NAME = "osm_map_cache"
+    private const val MAX_DISK_FILES = 20
+    private const val MAX_MEMORY_ENTRIES = 8
+    private val memoryCache = object : LinkedHashMap<String, Bitmap>(MAX_MEMORY_ENTRIES + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean =
+            size > MAX_MEMORY_ENTRIES
+    }
+
+    fun keyFor(lat: Double, lon: Double, zoom: Int): String {
+        // Quantize to ~11m (4 decimal places) so minor GPS jitter still hits the cache
+        val qLat = (lat * 10_000.0).roundToInt()
+        val qLon = (lon * 10_000.0).roundToInt()
+        return String.format(Locale.US, "z%d_%d_%d", zoom, qLat, qLon)
+    }
+
+    fun getMemory(key: String): Bitmap? = synchronized(memoryCache) {
+        memoryCache[key]?.takeIf { !it.isRecycled }
+    }
+
+    suspend fun loadOrFetch(context: Context, lat: Double, lon: Double, zoom: Int): Bitmap? {
+        val key = keyFor(lat, lon, zoom)
+        getMemory(key)?.let { return it }
+
+        val diskFile = File(File(context.cacheDir, CACHE_DIR_NAME), "$key.png")
+        if (diskFile.exists() && diskFile.length() > 0L) {
+            val fromDisk = runCatching { BitmapFactory.decodeFile(diskFile.absolutePath) }.getOrNull()
+            if (fromDisk != null) {
+                diskFile.setLastModified(System.currentTimeMillis())
+                synchronized(memoryCache) { memoryCache[key] = fromDisk }
+                return fromDisk
+            }
+        }
+
+        val fetched = fetchCenteredOsmMap(lat, lon, zoom) ?: return null
+        synchronized(memoryCache) { memoryCache[key] = fetched }
+        saveToDisk(diskFile, fetched)
+        return fetched
+    }
+
+    private fun saveToDisk(target: File, bitmap: Bitmap) {
+        runCatching {
+            val dir = target.parentFile ?: return
+            dir.mkdirs()
+            val tmp = File(dir, "${target.name}.tmp")
+            FileOutputStream(tmp).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            pruneOldFiles(dir)
+        }
+    }
+
+    private fun pruneOldFiles(dir: File) {
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".png") } ?: return
+        if (files.size <= MAX_DISK_FILES) return
+        files.sortedBy { it.lastModified() }
+            .take(files.size - MAX_DISK_FILES)
+            .forEach { runCatching { it.delete() } }
+    }
+}
+
+private suspend fun fetchCenteredOsmMap(lat: Double, lon: Double, zoom: Int): Bitmap? = runCatching {
     val tileSize = 256
     val n = (1 shl zoom).toDouble()
     val exactX = (lon + 180.0) / 360.0 * n
@@ -196,22 +291,29 @@ private fun fetchCenteredOsmMap(lat: Double, lon: Double, zoom: Int): Bitmap? = 
     val centerTileY = floor(exactY).toInt()
     val fracX = ((exactX - centerTileX) * tileSize).toInt()
     val fracY = ((exactY - centerTileY) * tileSize).toInt()
+    val maxIdx = (1 shl zoom)
+
+    val tiles = coroutineScope {
+        (-1..1).flatMap { dy ->
+            (-1..1).map { dx ->
+                async(Dispatchers.IO) {
+                    val tx = ((centerTileX + dx) % maxIdx + maxIdx) % maxIdx
+                    val ty = (centerTileY + dy).coerceIn(0, maxIdx - 1)
+                    Triple(dx, dy, downloadTile(zoom, tx, ty))
+                }
+            }
+        }.awaitAll()
+    }
 
     // Stitch 3x3 grid and crop a 512x288 viewport centered exactly on (lat, lon)
     val mosaic = Bitmap.createBitmap(tileSize * 3, tileSize * 3, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(mosaic)
     var loadedAny = false
 
-    for (dy in -1..1) {
-        for (dx in -1..1) {
-            val maxIdx = (1 shl zoom)
-            val tx = ((centerTileX + dx) % maxIdx + maxIdx) % maxIdx
-            val ty = (centerTileY + dy).coerceIn(0, maxIdx - 1)
-            val tile = downloadTile(zoom, tx, ty)
-            if (tile != null) {
-                canvas.drawBitmap(tile, ((dx + 1) * tileSize).toFloat(), ((dy + 1) * tileSize).toFloat(), null)
-                loadedAny = true
-            }
+    for ((dx, dy, tile) in tiles) {
+        if (tile != null) {
+            canvas.drawBitmap(tile, ((dx + 1) * tileSize).toFloat(), ((dy + 1) * tileSize).toFloat(), null)
+            loadedAny = true
         }
     }
     if (!loadedAny) return null
