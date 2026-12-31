@@ -1,6 +1,7 @@
 package dev.payton.betterblue
 
 import android.content.Intent
+import android.os.Looper
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -24,6 +25,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(AndroidJUnit4::class)
@@ -32,6 +34,20 @@ class WidgetInteractionTest {
 
     @get:Rule
     val composeRule = createEmptyComposeRule()
+
+    private fun awaitCondition(timeoutMillis: Long = 5_000, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (!condition() && System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun confirmDialogNodeCount(): Int =
+        runCatching {
+            composeRule.onAllNodesWithTag("command_confirm_dialog").fetchSemanticsNodes().size
+        }.getOrDefault(0)
 
     private fun seedSignedInApp(app: TestBetterBlueApplication, biometricToConfirm: Boolean) {
         val vehicle = sampleEvVehicle()
@@ -100,9 +116,9 @@ class WidgetInteractionTest {
         )
 
         ActivityScenario.launch<WidgetCommandActivity>(intent).use {
-            composeRule.waitForIdle()
+            awaitCondition { app.enqueuedWidgetCommands.isNotEmpty() }
             assertTrue(app.fakeBiometricConfirmer.promptTitles.any { it.contains("Unlock") })
-            assertEquals(0, composeRule.onAllNodesWithTag("command_confirm_dialog").fetchSemanticsNodes().size)
+            assertEquals(0, confirmDialogNodeCount())
             assertEquals(listOf(sampleEvVehicle().vin to "unlock"), app.enqueuedWidgetCommands)
         }
     }
@@ -139,9 +155,9 @@ class WidgetInteractionTest {
         )
 
         ActivityScenario.launch<WidgetCommandActivity>(intent).use {
-            composeRule.waitForIdle()
+            awaitCondition { app.enqueuedWidgetCommands.isNotEmpty() }
             assertTrue(app.fakeBiometricConfirmer.promptTitles.any { it.contains("Unlock") })
-            assertEquals(0, composeRule.onAllNodesWithTag("command_confirm_dialog").fetchSemanticsNodes().size)
+            assertEquals(0, confirmDialogNodeCount())
             assertEquals(listOf(sampleEvVehicle().vin to "unlock"), app.enqueuedWidgetCommands)
         }
     }
@@ -160,8 +176,9 @@ class WidgetInteractionTest {
         )
 
         ActivityScenario.launch<WidgetCommandActivity>(intent).use {
-            composeRule.waitForIdle()
+            awaitCondition { app.fakeBiometricConfirmer.promptTitles.isNotEmpty() }
             assertTrue(app.fakeBiometricConfirmer.promptTitles.any { it.contains("Unlock") })
+            assertEquals(0, confirmDialogNodeCount())
             assertTrue(app.enqueuedWidgetCommands.isEmpty())
         }
     }
