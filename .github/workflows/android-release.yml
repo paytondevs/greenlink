@@ -201,7 +201,7 @@ jobs:
 
           which swift
           swift --version
-          swift sdk list | grep -qxF "swift-${SWIFT_VERSION}-RELEASE_android"
+          swift sdk list --swift-sdks-path "$HOME/.swiftpm/swift-sdks" | grep -qxF "swift-${SWIFT_VERSION}-RELEASE_android"
 
       - name: Cache SwiftPM BetterBlueKit build
         if: steps.bbk-jnilibs.outputs.cache-hit != 'true'

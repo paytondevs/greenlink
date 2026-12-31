@@ -47,6 +47,7 @@ build_abi() {
   (
     cd "$SWIFT_PKG_DIR"
     swift build \
+      --swift-sdks-path "$(dirname "$SWIFT_SDK_BUNDLE")" \
       --swift-sdk "$swift_triple" \
       --scratch-path "$scratch_dir" \
       -c "$BUILD_CONFIG" \
