@@ -101,6 +101,11 @@ android {
         unitTests {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true
+            all {
+                // Conscrypt 2.9's OpenSSLXDHKeyPairGenerator rejects NamedParameterSpec on JDK 21+
+                // when Robolectric fetches runtime artifacts over TLS 1.3 after inserting Conscrypt.
+                it.systemProperty("jdk.tls.namedGroups", "secp256r1,secp384r1")
+            }
         }
     }
 }
