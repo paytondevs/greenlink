@@ -141,9 +141,9 @@ jobs:
 
       # Reuse prebuilt Swift BetterBlueKit Android .so libraries whenever the BetterBlueKit commit
       # and build script are unchanged, skipping Swift cross-compilation on Android-only pushes.
-      - name: Cache prebuilt Swift BetterBlueKit libraries
+      - name: Restore prebuilt Swift BetterBlueKit libraries
         id: bbk-jnilibs
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: |
             betterbluekit-android/src/main/jniLibs
@@ -232,8 +232,19 @@ jobs:
             fi
           done
 
+      - name: Save prebuilt Swift BetterBlueKit libraries
+        if: steps.bbk-jnilibs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            betterbluekit-android/src/main/jniLibs
+            betterbluekit-android/src/main/cpp/include/betterbluekit_c.h
+          key: ${{ steps.bbk-jnilibs.outputs.cache-primary-key }}
+
       - name: Run unit tests & lint
-        run: ./gradlew testDebugUnitTest lintDebug
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest lintDebug
 
       - name: Restore signing key
         env:
